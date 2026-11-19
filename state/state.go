@@ -14,9 +14,19 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 )
+
+// idRE matches valid host identifiers on the wire: 1-64 ASCII letters, digits,
+// dots, underscores, or hyphens.
+var idRE = regexp.MustCompile(`^[A-Za-z0-9._-]{1,64}$`)
+
+// ValidID reports whether s is a valid host identifier accepted by the
+// coordinator API and agent flags. "." and ".." are rejected so URL path
+// parameters cannot be canonicalized away by http.ServeMux.
+func ValidID(s string) bool { return s != "." && s != ".." && idRE.MatchString(s) }
 
 // Assignment kinds identify what a take targets: a shared monitor or a HID
 // peripheral.

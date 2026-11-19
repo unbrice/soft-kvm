@@ -2,6 +2,8 @@
 //
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+// tls_test.go: unit tests for secret-derived mTLS identities and fingerprints.
+
 package identity
 
 import (
@@ -21,9 +23,6 @@ func TestKeyFingerprint(t *testing.T) {
 	}
 	if fp1 == KeyFingerprint("secret-b") {
 		t.Fatal("different secrets produced the same fingerprint")
-	}
-	if len(fp1) != 16 {
-		t.Fatalf("fingerprint %q is %d chars, want 16", fp1, len(fp1))
 	}
 	b, err := hex.DecodeString(fp1)
 	if err != nil || len(b) != 8 || hex.EncodeToString(b) != fp1 {
@@ -82,9 +81,6 @@ func mtlsPair(t *testing.T, srvTok, cliTok string) (srvErr, cliErr error) {
 
 	srvCh := make(chan error, 1)
 	go func() {
-		// Explicit close, not t.Cleanup: registering a cleanup from a spawned
-		// goroutine panics if the test has already finished, and srvCh is
-		// always received below, so this goroutine cannot outlive mtlsPair.
 		conn, err := ln.Accept()
 		if err != nil {
 			srvCh <- err
@@ -95,8 +91,6 @@ func mtlsPair(t *testing.T, srvTok, cliTok string) (srvErr, cliErr error) {
 			srvCh <- errors.Join(err, s.Close())
 			return
 		}
-		// Close also closes conn; Join keeps a close error visible only when
-		// the handshake itself succeeded.
 		srvCh <- errors.Join(s.Handshake(), s.Close())
 	}()
 
@@ -104,7 +98,7 @@ func mtlsPair(t *testing.T, srvTok, cliTok string) (srvErr, cliErr error) {
 	if err != nil {
 		t.Fatalf("Dial: %v", err)
 	}
-	cli := tls.Client(conn, cliCfg) // Close also closes conn
+	cli := tls.Client(conn, cliCfg)
 	if err := cli.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
 		t.Fatalf("SetDeadline: %v", err)
 	}

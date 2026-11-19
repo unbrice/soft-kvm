@@ -11,7 +11,6 @@ package discover
 
 import (
 	"context"
-	"errors"
 	"iter"
 	"log/slog"
 	"net"
@@ -35,11 +34,16 @@ const (
 
 	browseInitialBackoff = time.Second
 	browseMaxBackoff     = 60 * time.Second
+
+	// maxRoundEntries caps how many entries one browse round buffers while the
+	// caller is busy dialling earlier candidates. Any further entries in the
+	// round are still drained so zeroconf's goroutine cannot block.
+	maxRoundEntries = 256
 )
 
 // Advertise registers the server under _soft-kvm._tcp.local. with instance
-// name `instance` on `port` and the TXT record from txtRecord. The returned
-// func deregisters.
+// name instance on port and the TXT record from txtRecord. The returned func
+// deregisters.
 func Advertise(instance string, port int, fp string) (stop func(), err error) {
 	srv, err := zeroconf.Register(instance, serviceType, "local.", port, txtRecord(instance, fp), nil)
 	if err != nil {
@@ -55,12 +59,7 @@ func txtRecord(instance, fp string) []string {
 	return []string{"proto=1", "id=" + instance, "kh=" + fp}
 }
 
-// browseRound runs one mDNS browse round bounded by ctx (typically
-// browseRoundTimeout) and yields every address of every matching entry as
-// "host:port", ordered by rankAddrs. Entries whose kh= fingerprint is missing
-// or differs from wantFP are warned about once per distinct fingerprint in the
-// round and skipped; an empty wantFP disables the check. Iteration stops when
-// yield returns false, ctx ends, or resolver setup fails.
+// zeroconfBrowse starts one mDNS browse round on a fresh resolver.
 //
 // grandcat/zeroconf is unmaintained (v1.0.0, 2021; last commit 2023) and two
 // of its known bugs shape this function: reusing a resolver or entries
@@ -68,44 +67,96 @@ func txtRecord(instance, fp string) []string {
 // (#118, #113), so every round allocates both fresh; and the mainloop drops an
 // entry whose first response carries no A/AAAA record (#124), which the retry
 // loop in Resolver.Resolve absorbs.
-func browseRound(ctx context.Context, wantFP string, yield func(string) bool) error {
+func zeroconfBrowse(ctx context.Context, entries chan *zeroconf.ServiceEntry) error {
 	resolver, err := zeroconf.NewResolver(nil)
 	if err != nil {
 		return err
 	}
-
-	// Buffered: zeroconf's mainloop sends with no ctx select, so an unbuffered
-	// channel would strand that goroutine on a send racing the round's timeout.
-	entries := make(chan *zeroconf.ServiceEntry, 1)
 	if err := resolver.Browse(ctx, serviceType, "local.", entries); err != nil {
+		// In grandcat/zeroconf@v1.0.0, Browse unconditionally spawns mainloop
+		// before the initial query and cancels it on error; mainloop always
+		// closes entries on cancellation (params.done). Drain entries until
+		// closed so a raced send cannot strand mainloop.
+		for range entries {
+		}
+		return err
+	}
+	return nil
+}
+
+// browseEntries runs one browse round bounded by browseRoundTimeout and yields
+// every address of every matching entry as "host:port", ordered by rankAddrs.
+// Entries whose kh= fingerprint differs from wantFP are warned about once per
+// distinct fingerprint recorded in warned and skipped; an empty wantFP
+// disables the check.
+func browseEntries(
+	ctx context.Context,
+	startBrowse func(context.Context, chan *zeroconf.ServiceEntry) error,
+	wantFP string,
+	warned map[string]struct{},
+	yield func(string) bool,
+) error {
+	if warned == nil {
+		warned = make(map[string]struct{})
+	}
+	browseCtx, cancelBrowse := context.WithTimeout(ctx, browseRoundTimeout)
+	entries := make(chan *zeroconf.ServiceEntry, 16)
+	if err := startBrowse(browseCtx, entries); err != nil {
+		cancelBrowse()
 		return err
 	}
 
-	warned := make(map[string]bool) // fingerprints already warned about
-	for {
-		select {
-		case entry := <-entries:
+	// Drain entries on a dedicated goroutine so a slow yield (e.g. a 5 s dial)
+	// never expires browseCtx before remaining entries arrive, and an early stop
+	// cannot strand zeroconf's mainloop (which sends without selecting on
+	// ctx.Done).
+	out := make(chan *zeroconf.ServiceEntry, maxRoundEntries)
+	go func() {
+		defer close(out)
+		for entry := range entries {
 			if entry == nil {
 				continue
 			}
-			if wantFP != "" {
-				fp := entryFingerprint(entry)
-				if fp != wantFP {
-					if !warned[fp] {
-						warned[fp] = true
-						slog.Warn("ignoring soft-kvm server advertising a different token",
-							"instance", entry.Instance, "fingerprint", fp)
-					}
-					continue
-				}
+			select {
+			case out <- entry:
+			default:
 			}
-			for _, ip := range rankAddrs(entry) {
-				if !yield(net.JoinHostPort(ip.String(), strconv.Itoa(entry.Port))) {
-					return nil
-				}
+		}
+	}()
+	defer func() {
+		cancelBrowse()
+		for range out {
+		}
+	}()
+
+	for {
+		var entry *zeroconf.ServiceEntry
+		var ok bool
+		select {
+		case entry, ok = <-out:
+			if !ok {
+				return context.Cause(ctx)
 			}
 		case <-ctx.Done():
-			return ctx.Err()
+			return context.Cause(ctx)
+		}
+		if wantFP != "" {
+			if fp := entryFingerprint(entry); fp != wantFP {
+				if _, seen := warned[fp]; !seen {
+					warned[fp] = struct{}{}
+					slog.Warn("ignoring soft-kvm server advertising a different token",
+						"instance", entry.Instance, "fingerprint", fp)
+				}
+				continue
+			}
+		}
+		for _, ip := range rankAddrs(entry) {
+			if ctx.Err() != nil {
+				return context.Cause(ctx)
+			}
+			if !yield(net.JoinHostPort(ip.String(), strconv.Itoa(entry.Port))) {
+				return nil
+			}
 		}
 	}
 }
@@ -121,7 +172,8 @@ func entryFingerprint(entry *zeroconf.ServiceEntry) string {
 }
 
 // rankAddrs returns the entry's addresses ordered for dialling: routable IPv4,
-// routable IPv6, link-local IPv4, link-local IPv6; loopback is excluded. A
+// routable IPv6, link-local IPv4; loopback and link-local IPv6 are excluded
+// (fe80::/10 requires a "%zone" scope that zeroconf's bare net.IP lacks). A
 // multi-homed server advertises every interface it has — Docker bridges, VPN
 // tunnels, self-assigned 169.254/16 — and zeroconf does not filter them
 // (grandcat/zeroconf#43, fixed only by the unmerged PR #125), so any single
@@ -129,23 +181,32 @@ func entryFingerprint(entry *zeroconf.ServiceEntry) string {
 // cannot recognise an unroutable *private* address (a bridge IP looks like a
 // LAN IP), so reachability is proven by the caller's real request.
 func rankAddrs(entry *zeroconf.ServiceEntry) []net.IP {
-	var ranked []net.IP
-	for _, linkLocal := range []bool{false, true} {
-		for _, addrs := range [][]net.IP{entry.AddrIPv4, entry.AddrIPv6} {
-			for _, ip := range addrs {
-				if ip.IsLoopback() || ip.IsLinkLocalUnicast() != linkLocal {
-					continue
-				}
-				ranked = append(ranked, ip)
-			}
+	var ranked, linkLocalV4 []net.IP
+	for _, ip := range entry.AddrIPv4 {
+		if ip.To4() == nil || ip.IsLoopback() {
+			continue
 		}
+		if ip.IsLinkLocalUnicast() {
+			linkLocalV4 = append(linkLocalV4, ip)
+			continue
+		}
+		ranked = append(ranked, ip)
 	}
-	return ranked
+	for _, ip := range entry.AddrIPv6 {
+		if len(ip) == 0 || ip.IsLoopback() || ip.IsLinkLocalUnicast() {
+			continue
+		}
+		ranked = append(ranked, ip)
+	}
+	return append(ranked, linkLocalV4...)
 }
 
 // Resolver resolves server addresses, caching the last working one.
 type Resolver struct {
 	cachePath string
+
+	// Optional test hook; nil uses zeroconf.
+	browse func(ctx context.Context, entries chan *zeroconf.ServiceEntry) error
 }
 
 // NewResolver returns a Resolver that reads and writes its cache at cachePath.
@@ -184,13 +245,18 @@ func (r *Resolver) Resolve(ctx context.Context, explicit, wantFP string) iter.Se
 			// Fall through to mDNS: the cached address may be stale.
 		}
 
+		startBrowse := r.browse
+		if startBrowse == nil {
+			startBrowse = zeroconfBrowse
+		}
+
+		// Persist warned foreign fingerprints across rounds so one rogue or
+		// misconfigured server on the LAN does not spam logs every round.
+		warned := make(map[string]struct{})
 		backoff := browseInitialBackoff
 		for ctx.Err() == nil {
-			// A short per-round timeout forces re-browsing to retransmit the
-			// multicast query, which survives dropped packets on WiFi.
-			bctx, cancel := context.WithTimeout(ctx, browseRoundTimeout)
 			yielded, stopped := false, false
-			err := browseRound(bctx, wantFP, func(addr string) bool {
+			err := browseEntries(ctx, startBrowse, wantFP, warned, func(addr string) bool {
 				yielded = true
 				if !yield(addr) {
 					stopped = true
@@ -198,11 +264,10 @@ func (r *Resolver) Resolve(ctx context.Context, explicit, wantFP string) iter.Se
 				}
 				return true
 			})
-			cancel()
 			if stopped || ctx.Err() != nil {
 				return
 			}
-			if err != nil && !errors.Is(err, context.DeadlineExceeded) {
+			if err != nil {
 				slog.Debug("browse failed, retrying", "error", err, "backoff", backoff)
 			} else if !yielded {
 				slog.Debug("browse round found no server, retrying", "backoff", backoff)
@@ -217,17 +282,45 @@ func (r *Resolver) Resolve(ctx context.Context, explicit, wantFP string) iter.Se
 	}
 }
 
-// Save writes "host:port\n" to the cache path. It is best-effort: failures are
-// logged but never fatal.
+// Save writes "host:port\n" to the cache path atomically (mode 0600). It is
+// best-effort: failures are logged but never fatal.
 func (r *Resolver) Save(addr string) {
-	dir := filepath.Dir(r.cachePath)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		slog.Error("failed to create state directory", "dir", dir, "error", err)
-		return
-	}
-	if err := os.WriteFile(r.cachePath, []byte(addr+"\n"), 0o600); err != nil {
+	if err := writeAtomic(r.cachePath, []byte(addr+"\n")); err != nil {
 		slog.Error("failed to cache server address", "path", r.cachePath, "error", err)
 	}
+}
+
+func writeAtomic(path string, data []byte) error {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(dir, ".server-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	ok := false
+	defer func() {
+		if !ok {
+			_ = tmp.Close()
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	if _, err := tmp.Write(data); err != nil {
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpPath, path); err != nil {
+		return err
+	}
+	ok = true
+	return nil
 }
 
 // load reads the last successfully used server address from the cache path.

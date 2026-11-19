@@ -2,8 +2,7 @@
 //
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-// tls.go: deterministic mTLS identities and mDNS key fingerprint derived from
-// the shared secret.
+// tls.go: deterministic mTLS identities and mDNS key fingerprint.
 
 // Package identity derives the coordinator's and agents' mutual-TLS
 // certificates and mDNS key fingerprint deterministically from SOFTKVM_TOKEN.
@@ -69,7 +68,7 @@ func KeyFingerprint(secret string) string {
 // certificates: knowing the secret is what lets a server present the CA, lets a
 // client trust only that CA, and lets a client present a valid client
 // certificate — with no PKI or configuration beyond SOFTKVM_TOKEN.
-func tlsIdentity(secret string) (ca tls.Certificate, client tls.Certificate, err error) {
+func tlsIdentity(secret string) (ca, client tls.Certificate, err error) {
 	seed, err := hkdf.Key(sha256.New, []byte(secret), nil, hkdfInfoTLS, ed25519.SeedSize)
 	if err != nil {
 		return tls.Certificate{}, tls.Certificate{}, err

@@ -2,6 +2,8 @@
 //
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+// state_test.go: persistence, wire encoding, and key parsing tests.
+
 package state
 
 import (
@@ -27,7 +29,8 @@ func TestStateRoundTrip(t *testing.T) {
 			Activation: 4,
 		}},
 	}
-	ownerPath := filepath.Join(dir, "owner.json")
+	subDir := filepath.Join(dir, "nested")
+	ownerPath := filepath.Join(subDir, "owner.json")
 	if err := Save(ownerPath, owner); err != nil {
 		t.Fatalf("Save owner: %v", err)
 	}
@@ -38,6 +41,27 @@ func TestStateRoundTrip(t *testing.T) {
 	}
 	if !reflect.DeepEqual(loadedOwner, owner) {
 		t.Errorf("owner round-trip mismatch: got %+v, want %+v", loadedOwner, owner)
+	}
+
+	// Overwriting replaces the file cleanly and leaves no temp files behind.
+	owner.Owner = "linux"
+	owner.Epoch = 8
+	if err := Save(ownerPath, owner); err != nil {
+		t.Fatalf("overwrite owner: %v", err)
+	}
+	var overwritten OwnerState
+	if err := Load(ownerPath, &overwritten); err != nil {
+		t.Fatalf("Load overwritten owner: %v", err)
+	}
+	if !reflect.DeepEqual(overwritten, owner) {
+		t.Errorf("overwritten owner mismatch: got %+v, want %+v", overwritten, owner)
+	}
+	entries, err := os.ReadDir(subDir)
+	if err != nil {
+		t.Fatalf("ReadDir: %v", err)
+	}
+	if len(entries) != 1 || entries[0].Name() != "owner.json" {
+		t.Errorf("unexpected files in state dir: %v", entries)
 	}
 
 	agent := AgentState{HandledOwner: "linux", HandledActivation: 3, HandledSeqs: map[string]Seq{"hid/mouse": 5}}
@@ -81,34 +105,6 @@ func TestStateGarbageFile(t *testing.T) {
 	}
 }
 
-func TestStateFileComplete(t *testing.T) {
-	dir := t.TempDir()
-	path := filepath.Join(dir, "state.json")
-
-	v := OwnerState{Owner: "linux", Epoch: 3, Since: time.Now().UTC().Round(time.Second)}
-	if err := Save(path, v); err != nil {
-		t.Fatalf("Save: %v", err)
-	}
-
-	// The file must exist and be readable, with valid JSON, immediately after
-	// Save returns (no partial writes).
-	data, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatalf("ReadFile after save: %v", err)
-	}
-	if len(data) == 0 {
-		t.Fatal("saved file is empty")
-	}
-
-	var loaded OwnerState
-	if err := Load(path, &loaded); err != nil {
-		t.Fatalf("Load after save: %v", err)
-	}
-	if !reflect.DeepEqual(loaded, v) {
-		t.Errorf("loaded mismatch: got %+v, want %+v", loaded, v)
-	}
-}
-
 // Assignment encodes every field without omitempty, so a client decoding into
 // a reused struct never keeps a stale value.
 func TestAssignmentEncodesEveryField(t *testing.T) {
@@ -139,6 +135,19 @@ func TestParseAssignmentKey(t *testing.T) {
 	for _, s := range []string{"", "mouse", "led/x", "hid/", "/x"} {
 		if got, ok := ParseAssignmentKey(s); ok {
 			t.Errorf("ParseAssignmentKey(%q) = %+v, want no key", s, got)
+		}
+	}
+}
+
+func TestValidID(t *testing.T) {
+	for _, s := range []string{"mac", "linux-1.local_2", strings.Repeat("a", 64)} {
+		if !ValidID(s) {
+			t.Errorf("ValidID(%q) = false, want true", s)
+		}
+	}
+	for _, s := range []string{"", ".", "..", "a/b", "bad id", strings.Repeat("a", 65)} {
+		if ValidID(s) {
+			t.Errorf("ValidID(%q) = true, want false", s)
 		}
 	}
 }

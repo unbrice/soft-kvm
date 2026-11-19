@@ -20,10 +20,10 @@ package server
 import (
 	"context"
 	"crypto/rand"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"net/http"
@@ -40,9 +40,6 @@ import (
 	"github.com/unbrice/soft-kvm/identity"
 	"github.com/unbrice/soft-kvm/state"
 )
-
-// validID matches valid host identifiers accepted in path parameters.
-var validID = regexp.MustCompile(`^[A-Za-z0-9._-]{1,64}$`)
 
 // DefaultWaitTimeout is how long GET /wait blocks before returning 204 No
 // Content. It must be smaller than the client's WaitClientTimeout so the server
@@ -183,23 +180,11 @@ func (s *Server) WaiterCount(id string) int {
 func newUUID() string {
 	var b [16]byte
 	if _, err := rand.Read(b[:]); err != nil {
-		// crypto/rand.Read only fails on serious system errors; fall back to a
-		// random-looking value derived from time so the server can still start.
-		slog.Error("crypto/rand.Read failed", "error", err)
-		now := time.Now().UnixNano()
-		for i := 0; i < 16; i++ {
-			b[i] = byte(now >> (i * 4))
-		}
+		panic(fmt.Errorf("crypto/rand.Read: %w", err))
 	}
 	b[6] = (b[6] & 0x0f) | 0x40
 	b[8] = (b[8] & 0x3f) | 0x80
-	return fmt.Sprintf("%s-%s-%s-%s-%s",
-		hex.EncodeToString(b[0:4]),
-		hex.EncodeToString(b[4:6]),
-		hex.EncodeToString(b[6:8]),
-		hex.EncodeToString(b[8:10]),
-		hex.EncodeToString(b[10:16]),
-	)
+	return fmt.Sprintf("%x-%x-%x-%x-%x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16])
 }
 
 // Handler returns the http.Handler for the coordinator endpoints.
@@ -223,7 +208,7 @@ func (s *Server) Handler() http.Handler {
 // unless ?force=true is passed.
 func (s *Server) handleClaim(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
-	if !validID.MatchString(id) {
+	if !state.ValidID(id) {
 		writeError(w, http.StatusBadRequest, "invalid id")
 		return
 	}
@@ -233,7 +218,7 @@ func (s *Server) handleClaim(w http.ResponseWriter, r *http.Request) {
 
 	retake := queryBool(r, "retake")
 	if id == s.owner && !retake {
-		maybeWriteJSON(w, map[string]any{
+		writeJSON(w, http.StatusOK, map[string]any{
 			"owner":   s.owner,
 			"epoch":   s.epoch,
 			"changed": false,
@@ -252,13 +237,11 @@ func (s *Server) handleClaim(w http.ResponseWriter, r *http.Request) {
 		s.since = time.Now().UTC()
 	}
 	s.activation++
-	s.epoch++
-	s.persist()
+	s.bumpLocked(true)
 	slog.Info("claimed", "from", old, "to", s.owner,
 		"epoch", s.epoch, "activation", s.activation, "retake", retake)
-	s.wake()
 
-	maybeWriteJSON(w, map[string]any{
+	writeJSON(w, http.StatusOK, map[string]any{
 		"owner":   s.owner,
 		"epoch":   s.epoch,
 		"changed": true,
@@ -280,7 +263,7 @@ type takeRequest struct {
 // once for the whole batch.
 func (s *Server) handleTake(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
-	if !validID.MatchString(id) {
+	if !state.ValidID(id) {
 		writeError(w, http.StatusBadRequest, "invalid id")
 		return
 	}
@@ -329,7 +312,7 @@ func (s *Server) handleTake(w http.ResponseWriter, r *http.Request) {
 			"prev", a.Prev, "seq", a.Seq, "input", a.Input, "channel", a.Channel, "arrived", a.Arrived)
 	}
 	s.bumpLocked(changed)
-	maybeWriteJSON(w, map[string]any{"epoch": s.epoch, "changed": changed})
+	writeJSON(w, http.StatusOK, map[string]any{"epoch": s.epoch, "changed": changed})
 }
 
 // arrivedRequest is the body of POST /arrived/{id}.
@@ -339,11 +322,11 @@ type arrivedRequest struct {
 
 // handleArrived implements POST /arrived/{id}: the assignee reports that a
 // device it took is linked locally. An arrival that does not match a current,
-// un-arrived assignment of this assignee at the exact seq is ignored (e.g. it
-// answers a take that has since been superseded).
+// un-arrived HID assignment of this assignee at the exact seq is ignored (e.g.
+// it answers a take that has since been superseded, or targets a screen).
 func (s *Server) handleArrived(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
-	if !validID.MatchString(id) {
+	if !state.ValidID(id) {
 		writeError(w, http.StatusBadRequest, "invalid id")
 		return
 	}
@@ -358,6 +341,9 @@ func (s *Server) handleArrived(w http.ResponseWriter, r *http.Request) {
 
 	changed := false
 	for _, arr := range req.Arrivals {
+		if arr.Kind != state.KindHID {
+			continue
+		}
 		key := state.AssignmentKey{Kind: arr.Kind, Name: arr.Name}
 		a, ok := s.assignments[key]
 		if !ok || a.Assignee != id || a.Seq != arr.Seq || a.Arrived {
@@ -369,7 +355,7 @@ func (s *Server) handleArrived(w http.ResponseWriter, r *http.Request) {
 		slog.Info("arrived", "kind", a.Kind, "name", a.Name, "assignee", id, "seq", a.Seq)
 	}
 	s.bumpLocked(changed)
-	maybeWriteJSON(w, map[string]any{"epoch": s.epoch, "changed": changed})
+	writeJSON(w, http.StatusOK, map[string]any{"epoch": s.epoch, "changed": changed})
 }
 
 // bumpLocked ends a mutation: when changed, one epoch step, persisted, and
@@ -391,7 +377,7 @@ func validateTakes(takes []state.Take) error {
 	if len(takes) > MaxTakes {
 		return fmt.Errorf("%d takes, at most %d", len(takes), MaxTakes)
 	}
-	seen := make(map[state.AssignmentKey]bool, len(takes))
+	seen := make(map[state.AssignmentKey]struct{}, len(takes))
 	for _, t := range takes {
 		if t.Kind != state.KindScreen && t.Kind != state.KindHID {
 			return fmt.Errorf("invalid kind %q", t.Kind)
@@ -400,10 +386,10 @@ func validateTakes(takes []state.Take) error {
 			strings.IndexFunc(t.Name, func(r rune) bool { return !unicode.IsPrint(r) }) >= 0 {
 			return fmt.Errorf("invalid name %q: want 1-%d printable characters", t.Name, maxNameRunes)
 		}
-		if seen[t.Key()] {
+		if _, dup := seen[t.Key()]; dup {
 			return fmt.Errorf("%s/%s taken twice", t.Kind, t.Name)
 		}
-		seen[t.Key()] = true
+		seen[t.Key()] = struct{}{}
 		switch t.Kind {
 		case state.KindScreen:
 			if !validInput.MatchString(t.Input) || t.Channel != 0 {
@@ -418,10 +404,14 @@ func validateTakes(takes []state.Take) error {
 	return nil
 }
 
-// decodeBody reads a bounded JSON request body into v.
+// decodeBody reads a bounded JSON request body into v. json.Unmarshal rejects
+// trailing non-whitespace tokens natively.
 func decodeBody(w http.ResponseWriter, r *http.Request, v any) error {
-	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxBody))
-	if err := dec.Decode(v); err != nil {
+	data, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxBody))
+	if err != nil {
+		return fmt.Errorf("invalid body: %w", err)
+	}
+	if err := json.Unmarshal(data, v); err != nil {
 		return fmt.Errorf("invalid body: %w", err)
 	}
 	return nil
@@ -435,14 +425,13 @@ func queryBool(r *http.Request, name string) bool {
 
 // writeError answers with a JSON error body.
 func writeError(w http.ResponseWriter, status int, msg string) {
-	w.WriteHeader(status)
-	maybeWriteJSON(w, map[string]string{"error": msg})
+	writeJSON(w, status, map[string]string{"error": msg})
 }
 
 // handleState implements GET /state, returning the full ServerState snapshot.
 func (s *Server) handleState(w http.ResponseWriter, r *http.Request) {
 	st := s.CurrentState()
-	maybeWriteJSON(w, st)
+	writeJSON(w, http.StatusOK, st)
 }
 
 // CurrentState returns a snapshot of ServerState; caller must not mutate it.
@@ -453,51 +442,59 @@ func (s *Server) CurrentState() state.ServerState {
 }
 
 // handleWait implements GET /wait?epoch=N&id=<me>. If epoch already differs
-// from the server's current epoch, it responds immediately with 200
-// {owner, epoch}. Otherwise it registers id as live and blocks on the broadcast
-// channel until an epoch change (200), waitTimeout elapses (204 No Content), or
-// the request context cancels (e.g. server shutdown). When the last waiter for
-// id exits, id stays live for LiveGraceTime.
+// from the server's current epoch, it refreshes id's liveness grace and
+// responds immediately with 200 {owner, epoch}. Otherwise it registers id as
+// live and blocks on the broadcast channel until an epoch change (200),
+// waitTimeout elapses (204 No Content), or the request context cancels (e.g.
+// server shutdown). When the last waiter for id exits, id stays live for
+// LiveGraceTime.
 func (s *Server) handleWait(w http.ResponseWriter, r *http.Request) {
 	epochStr := r.URL.Query().Get("epoch")
 	id := r.URL.Query().Get("id")
 
 	if epochStr == "" || id == "" {
-		w.WriteHeader(http.StatusBadRequest)
-		maybeWriteJSON(w, map[string]string{"error": "missing epoch or id"})
+		writeError(w, http.StatusBadRequest, "missing epoch or id")
+		return
+	}
+	if !state.ValidID(id) {
+		writeError(w, http.StatusBadRequest, "invalid id")
 		return
 	}
 	epoch, err := strconv.ParseInt(epochStr, 10, 64)
 	if err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		maybeWriteJSON(w, map[string]string{"error": "invalid epoch"})
+		writeError(w, http.StatusBadRequest, "invalid epoch")
 		return
 	}
 
 	s.mu.Lock()
 	if epoch != s.epoch {
-		st := s.serverStateLocked()
+		// Refresh liveness even on immediate stale-epoch returns so a host
+		// catching up across rapid epoch steps stays marked live.
+		s.lastWait[id] = time.Now()
+		owner, curEpoch := s.owner, s.epoch
 		s.mu.Unlock()
-		maybeWriteJSON(w, map[string]any{"owner": st.Owner, "epoch": st.Epoch})
+		writeJSON(w, http.StatusOK, map[string]any{"owner": owner, "epoch": curEpoch})
 		return
 	}
 
 	s.waiters[id]++
 	bc := s.broadcast
+	timeout := s.waitTimeout
 	slog.Debug("wait registered", "id", id, "epoch", s.epoch)
 	s.mu.Unlock()
 
 	defer s.deregisterWaiter(id)
 
-	timeout := s.waitTimeout
 	if timeout <= 0 {
 		timeout = DefaultWaitTimeout
 	}
 
 	select {
 	case <-bc:
-		st := s.CurrentState()
-		maybeWriteJSON(w, map[string]any{"owner": st.Owner, "epoch": st.Epoch})
+		s.mu.Lock()
+		owner, curEpoch := s.owner, s.epoch
+		s.mu.Unlock()
+		writeJSON(w, http.StatusOK, map[string]any{"owner": owner, "epoch": curEpoch})
 	case <-time.After(timeout):
 		w.WriteHeader(http.StatusNoContent)
 	case <-r.Context().Done():
@@ -551,10 +548,8 @@ func cmpKeys(a, b state.AssignmentKey) int {
 	return strings.Compare(a.Name, b.Name)
 }
 
-// wake broadcasts an epoch change to all active /wait handlers by closing the
-// current broadcast channel and replacing it. Closing a single channel wakes
-// every selecting waiter cleanly without per-waiter channels or sync.Cond
-// helper goroutines. Caller must hold s.mu.
+// wake unblocks all active /wait handlers by closing and replacing the
+// broadcast channel. Caller must hold s.mu.
 func (s *Server) wake() {
 	close(s.broadcast)
 	s.broadcast = make(chan struct{})
@@ -592,6 +587,8 @@ func (s *Server) Run(ctx context.Context, addr string) error {
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		if err := srv.Shutdown(shutdownCtx); err != nil {
+			_ = srv.Close()
+			<-errCh
 			return err
 		}
 		if err := <-errCh; err != nil && !errors.Is(err, http.ErrServerClosed) {
@@ -603,14 +600,17 @@ func (s *Server) Run(ctx context.Context, addr string) error {
 	}
 }
 
-// maybeWriteJSON encodes v to w. A marshal error is a programming bug —
-// every payload here is a JSON-safe value — so it panics. A write error means
-// the client is already gone and is ignored.
-func maybeWriteJSON(w http.ResponseWriter, v any) {
+// writeJSON sets Content-Type, writes status, and encodes v to w. A marshal
+// error is a programming bug — every payload here is a JSON-safe value — so it
+// panics before writing headers. A write error means the client is already gone
+// and is ignored.
+func writeJSON(w http.ResponseWriter, status int, v any) {
 	data, err := json.Marshal(v)
 	if err != nil {
 		panic(err)
 	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
 	_, _ = w.Write(data)
 }
 
