@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-// worker.go: run-level worker for commands, give-aways and notifications.
+// worker.go: run-level worker for commands, give-aways, and notifications.
 
 package agent
 
@@ -14,7 +14,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/unbrice/soft-kvm/client"
 	"github.com/unbrice/soft-kvm/model"
 	"github.com/unbrice/soft-kvm/screen"
 	"github.com/unbrice/soft-kvm/state"
@@ -61,7 +60,9 @@ func (a *agent) workerLoop(ctx context.Context) error {
 			if ctx.Err() != nil {
 				return nil
 			}
-			if err := a.cfg.Runner(ctx, a.cfg.NotifyArgv); err != nil {
+			if err := a.bounded(ctx, func(ctx context.Context) error {
+				return a.cfg.Runner(ctx, a.cfg.NotifyArgv)
+			}); err != nil {
 				slog.Error("notify command failed", "error", err)
 			}
 		}
@@ -80,13 +81,13 @@ func (a *agent) workerLoop(ctx context.Context) error {
 	for {
 		select {
 		case <-ctx.Done():
-			return ctx.Err()
+			return context.Cause(ctx)
 		case d := <-a.decisions:
 			if len(d.Run) > 0 {
 				select {
 				case cmdsCh <- d.Run:
 				case <-ctx.Done():
-					return ctx.Err()
+					return context.Cause(ctx)
 				}
 			}
 			for _, h := range d.GiveAway {
@@ -113,12 +114,16 @@ func (a *agent) post(ctx context.Context, o model.Observation) {
 // bounded runs fn under --switch-timeout and wraps deadline expiry with
 // errSwitchTimeout so logs distinguish a timeout from a spontaneous failure.
 func (a *agent) bounded(ctx context.Context, fn func(context.Context) error) error {
-	sctx, cancel := context.WithTimeout(ctx, a.cfg.switchTimeoutOrDefault())
-	err := fn(sctx)
+	tctx, cancel := context.WithTimeoutCause(ctx, a.cfg.SwitchTimeout, errSwitchTimeout)
+	defer cancel()
+	err := fn(tctx)
 	cancel()
-	if errors.Is(sctx.Err(), context.DeadlineExceeded) {
+	if errors.Is(context.Cause(tctx), errSwitchTimeout) {
 		if err == nil {
 			return errSwitchTimeout
+		}
+		if errors.Is(err, errSwitchTimeout) {
+			return err
 		}
 		return fmt.Errorf("%w: %w", errSwitchTimeout, err)
 	}
@@ -210,9 +215,9 @@ func (a *agent) hidTakes(ctx context.Context) []state.Take {
 		}
 		arrived := false
 		if a.cfg.HIDPresent != nil {
-			pctx, cancel := context.WithTimeout(ctx, hidTakeProbeTimeout)
+			probeCtx, cancel := context.WithTimeout(ctx, hidTakeProbeTimeout)
 			var err error
-			arrived, err = a.cfg.HIDPresent(pctx, d.Target)
+			arrived, err = a.cfg.HIDPresent(probeCtx, d.Target)
 			cancel()
 			if err != nil {
 				slog.Warn("could not tell whether the device is here", "device", d.Name, "error", err)
@@ -230,29 +235,6 @@ func (a *agent) take(ctx context.Context, activation int64, takes []state.Take) 
 	return a.eachServer(ctx, func(ctx context.Context, base string) error {
 		return a.cfg.Client.Take(ctx, base, a.cfg.ID, activation, takes)
 	})
-}
-
-// eachServer calls fn against the candidates the resolver yields, the way a
-// claim does, until one answers. An answer that is a refusal ends it: another
-// candidate would be the same server.
-func (a *agent) eachServer(ctx context.Context, fn func(ctx context.Context, base string) error) error {
-	var last error
-	for base := range a.cfg.Resolver.Resolve(ctx, a.cfg.ExplicitServer, a.cfg.KeyFP) {
-		err := fn(ctx, base)
-		if err == nil {
-			a.cfg.Resolver.Save(base)
-			return nil
-		}
-		if errors.Is(err, client.ErrNotOwner) {
-			return err
-		}
-		slog.Debug("candidate failed", "base", base, "error", err)
-		last = err
-	}
-	if last == nil {
-		last = errors.New("no server candidate answered")
-	}
-	return last
 }
 
 func (a *agent) enqueueGiveAway(ctx context.Context, g *errgroup.Group, queues map[string]chan state.Assignment, h state.Assignment) {

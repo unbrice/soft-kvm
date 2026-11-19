@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-// watcher.go: /state + /wait watcher (discovery/backoff and long-poll).
+// watcher.go: server discovery, backoff, and /state + /wait long-poll.
 
 package agent
 
@@ -17,9 +17,14 @@ import (
 )
 
 const (
-	// stateTimeout bounds one GET /state request when resolving or refreshing
-	// server state.
+	// stateTimeout bounds one short coordinator RPC (/state, /claim, /take,
+	// /arrived) against a single candidate address.
 	stateTimeout = 5 * time.Second
+	// resolveTimeout bounds one multi-candidate resolution attempt (for claim
+	// and arrival reporting) so a stale cached address timing out at
+	// stateTimeout still leaves budget to fall through to mDNS and reach the
+	// live coordinator.
+	resolveTimeout = 15 * time.Second
 	// waitTimeout bounds one GET /wait long-poll. Must exceed
 	// client.WaitClientTimeout so the server's 204 fires before we cancel.
 	waitTimeout = 65 * time.Second
@@ -39,7 +44,7 @@ func (a *agent) watch(ctx context.Context, stateCh chan<- *state.ServerState) er
 		base, st, ok := a.connectServer(ctx)
 		if !ok {
 			if ctx.Err() != nil {
-				return ctx.Err()
+				return context.Cause(ctx)
 			}
 			slog.Error("watcher: no server candidate answered")
 			if err := b.wait(ctx); err != nil {
@@ -50,18 +55,20 @@ func (a *agent) watch(ctx context.Context, stateCh chan<- *state.ServerState) er
 		// A successful /state proves the coordinator is reachable; only now
 		// does the reconnect backoff reset.
 		b.reset()
-		a.cfg.Resolver.Save(base)
+		a.saveServer(base)
 		if !a.sendState(ctx, stateCh, st) {
-			return ctx.Err()
+			return context.Cause(ctx)
 		}
-		if err := a.poll(ctx, stateCh, base, st.Epoch, b); err != nil {
+		if err := a.poll(ctx, stateCh, base, st.Epoch); err != nil {
+			if ctx.Err() != nil {
+				return context.Cause(ctx)
+			}
+			if !a.sendState(ctx, stateCh, nil) {
+				return context.Cause(ctx)
+			}
 			if errors.Is(err, errSleepDetected) {
 				continue
 			}
-			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-				return ctx.Err()
-			}
-			// Any other error waits the backoff before re-resolving.
 			if werr := b.wait(ctx); werr != nil {
 				return werr
 			}
@@ -71,40 +78,39 @@ func (a *agent) watch(ctx context.Context, stateCh chan<- *state.ServerState) er
 
 // poll runs one long-poll session against base, sending every wake to stateCh.
 // It returns errSleepDetected when the wall jump implies a sleep, or any error
-// that should tear down this session. Cancellation returns ctx.Err().
-func (a *agent) poll(ctx context.Context, stateCh chan<- *state.ServerState, base string, epoch int64, b *backoff) error {
+// that should tear down this session. Cancellation returns context.Cause(ctx).
+func (a *agent) poll(ctx context.Context, stateCh chan<- *state.ServerState, base string, epoch int64) error {
 	for {
 		// Strip the monotonic clock reading so time.Since measures wall-clock
-		// elapsed time; a jump exceeding 2*client.WaitClientTimeout implies
-		// the host slept through the long-poll and should re-resolve at once.
+		// elapsed time; a jump exceeding 2*client.WaitClientTimeout implies the
+		// host slept through the long-poll and should re-resolve at once, even
+		// when sleep broke the socket and clientWait returned an error.
 		start := time.Now().Round(0)
 		woke, err := a.clientWait(ctx, base, epoch)
 		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		if err != nil {
-			slog.Error("watcher: wait failed", "error", err)
-			return err
+			return context.Cause(ctx)
 		}
 		if time.Since(start) > 2*client.WaitClientTimeout {
 			slog.Info("watcher: sleep detected, re-resolving")
 			return errSleepDetected
+		}
+		if err != nil {
+			slog.Error("watcher: wait failed", "error", err)
+			return err
 		}
 		if !woke {
 			continue
 		}
 		st, err := a.clientState(ctx, base)
 		if err != nil {
-			if errors.Is(err, context.Canceled) {
-				return ctx.Err()
+			if ctx.Err() != nil {
+				return context.Cause(ctx)
 			}
 			slog.Error("watcher: state failed", "error", err)
 			return err
 		}
-		b.reset()
-		a.cfg.Resolver.Save(base)
 		if !a.sendState(ctx, stateCh, st) {
-			return ctx.Err()
+			return context.Cause(ctx)
 		}
 		epoch = st.Epoch
 	}
@@ -114,12 +120,12 @@ func (a *agent) poll(ctx context.Context, stateCh chan<- *state.ServerState, bas
 // GET /state. ok is false when candidates run out (after one for explicit/env
 // sources, or on ctx cancellation for mDNS).
 func (a *agent) connectServer(ctx context.Context) (base string, st *state.ServerState, ok bool) {
-	for base := range a.cfg.Resolver.Resolve(ctx, a.cfg.ExplicitServer, a.cfg.KeyFP) {
+	for base := range a.resolve(ctx) {
 		st, err := a.clientState(ctx, base)
 		if err == nil {
 			return base, st, true
 		}
-		if errors.Is(err, context.Canceled) {
+		if ctx.Err() != nil {
 			return "", nil, false
 		}
 		slog.Debug("watcher: candidate failed", "base", base, "error", err)
@@ -128,15 +134,15 @@ func (a *agent) connectServer(ctx context.Context) (base string, st *state.Serve
 }
 
 func (a *agent) clientState(ctx context.Context, base string) (*state.ServerState, error) {
-	cctx, cancel := context.WithTimeout(ctx, stateTimeout)
+	ctx, cancel := context.WithTimeout(ctx, stateTimeout)
 	defer cancel()
-	return a.cfg.Client.State(cctx, base)
+	return a.cfg.Client.State(ctx, base)
 }
 
 func (a *agent) clientWait(ctx context.Context, base string, epoch int64) (bool, error) {
-	cctx, cancel := context.WithTimeout(ctx, waitTimeout)
+	ctx, cancel := context.WithTimeout(ctx, waitTimeout)
 	defer cancel()
-	return a.cfg.Client.Wait(cctx, base, epoch, a.cfg.ID)
+	return a.cfg.Client.Wait(ctx, base, epoch, a.cfg.ID)
 }
 
 func (a *agent) sendState(ctx context.Context, stateCh chan<- *state.ServerState, st *state.ServerState) bool {

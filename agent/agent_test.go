@@ -2,23 +2,28 @@
 //
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-// agent_test.go: wiring tests for the agent loop. The decider is real; the
-// detector, guard, runner, and screen/device seams are fakes; the coordinator
-// server is real under httptest.
+// agent_test.go: wiring tests for the agent loop with real decider and server.
 
 package agent
 
 import (
 	"context"
+	"crypto/tls"
+	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
+	"iter"
+	"net"
+	"net/http"
 	"net/http/httptest"
-	"net/url"
 	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/unbrice/soft-kvm/client"
@@ -33,38 +38,24 @@ import (
 
 const testToken = "test-token-12345"
 
-func agentTestBase(t *testing.T, raw string) string {
+func newAgentTestServer(t *testing.T) (*server.Server, string, *client.Client) {
 	t.Helper()
-	u, err := url.Parse(raw)
-	if err != nil {
-		t.Fatalf("parse url: %v", err)
-	}
-	return u.Host
-}
-
-func startTLSTestServer(t *testing.T, s *server.Server, token string) *httptest.Server {
-	t.Helper()
-	tlsCfg, err := identity.ServerTLSConfig(token)
+	s := server.NewServer(filepath.Join(t.TempDir(), "state.json"), testToken)
+	s.SetWaitTimeout(200 * time.Millisecond)
+	tlsCfg, err := identity.ServerTLSConfig(testToken)
 	if err != nil {
 		t.Fatalf("ServerTLSConfig: %v", err)
 	}
 	srv := httptest.NewUnstartedServer(s.Handler())
 	srv.TLS = tlsCfg
 	srv.StartTLS()
-	return srv
+	t.Cleanup(srv.Close)
+	return s, srv.Listener.Addr().String(), newTestClient(t)
 }
 
-func newAgentTestServer(t *testing.T) (*server.Server, *httptest.Server) {
+func newTestClient(t *testing.T) *client.Client {
 	t.Helper()
-	statePath := filepath.Join(t.TempDir(), "state.json")
-	s := server.NewServer(statePath, testToken)
-	s.SetWaitTimeout(200 * time.Millisecond)
-	return s, startTLSTestServer(t, s, testToken)
-}
-
-func newTestClient(t *testing.T, token string) *client.Client {
-	t.Helper()
-	c, err := client.NewClient(token)
+	c, err := client.NewClient(testToken)
 	if err != nil {
 		t.Fatalf("NewClient: %v", err)
 	}
@@ -109,15 +100,10 @@ func (d *fakeDetector) Run(ctx context.Context, attach chan<- bool) error {
 	}
 }
 
-type fakeGuard struct {
-	mu sync.RWMutex
-	ok bool
-}
+type fakeGuard bool
 
-func (g *fakeGuard) OK(context.Context) (bool, string) {
-	g.mu.RLock()
-	defer g.mu.RUnlock()
-	if g.ok {
+func (g fakeGuard) OK(context.Context) (bool, string) {
+	if g {
 		return true, "ok"
 	}
 	return false, "guards down"
@@ -148,15 +134,12 @@ func (r *recordingRunner) run(_ context.Context, argv []string) error {
 func (r *recordingRunner) Calls() [][]string {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	out := slices.Clone(r.calls)
-	slices.SortFunc(out, func(a, b []string) int { return slices.Compare(a, b) })
-	return out
+	return sortedCalls(r.calls)
 }
 
-// sortedCalls sorts calls as Calls does.
 func sortedCalls(calls [][]string) [][]string {
 	out := slices.Clone(calls)
-	slices.SortFunc(out, func(a, b []string) int { return slices.Compare(a, b) })
+	slices.SortFunc(out, slices.Compare[[]string])
 	return out
 }
 
@@ -175,32 +158,33 @@ func agentDeciderConfig(id string) *model.DeciderConfig {
 	}
 }
 
-func agentTestConfig(t *testing.T, base, statePath string, det Detector, guard Guard, runner Runner) Config {
+func agentTestConfig(t *testing.T, base, id string) Config {
 	t.Helper()
+	dir := t.TempDir()
 	return Config{
-		ID:             "linux",
+		ID:             id,
 		ExplicitServer: base,
 		KeyFP:          identity.KeyFingerprint(testToken),
-		Detector:       det,
-		Guard:          guard,
-		Client:         newTestClient(t, testToken),
-		Runner:         runner,
-		Decider:        agentDeciderConfig("linux"),
-		AgentStatePath: statePath,
+		Detector:       newFakeDetector(),
+		Guard:          fakeGuard(true),
+		Client:         newTestClient(t),
+		Runner:         (&recordingRunner{}).run,
+		Decider:        agentDeciderConfig(id),
+		AgentStatePath: filepath.Join(dir, "agent.json"),
 		NotifyArgv:     []string{"notify", "cmd"},
 		SwitchTimeout:  1 * time.Second,
 		GuardPoll:      20 * time.Millisecond,
 		BackoffBase:    10 * time.Millisecond,
-		Resolver:       discover.NewResolver(filepath.Join(t.TempDir(), "server")),
+		Resolver:       discover.NewResolver(filepath.Join(dir, "server")),
 	}
 }
 
-func runAgent(ctx context.Context, t *testing.T, cfg Config) {
+func runAgent(t *testing.T, cfg Config) {
 	t.Helper()
+	ctx := t.Context()
 	done := make(chan error, 1)
 	go func() { done <- Run(ctx, cfg) }()
 	t.Cleanup(func() {
-		<-ctx.Done()
 		select {
 		case err := <-done:
 			if err != nil {
@@ -213,47 +197,31 @@ func runAgent(ctx context.Context, t *testing.T, cfg Config) {
 }
 
 func TestAgentAttachClaims(t *testing.T) {
-	s, srv := newAgentTestServer(t)
-	defer srv.Close()
-	base := agentTestBase(t, srv.URL)
+	s, base, cl := newAgentTestServer(t)
 
 	det := newFakeDetector()
-	runner := &recordingRunner{}
-	guard := &fakeGuard{ok: true}
-	statePath := filepath.Join(t.TempDir(), "agent.json")
-	cfg := agentTestConfig(t, base, statePath, det, guard, runner.run)
-
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	runAgent(ctx, t, cfg)
+	cfg := agentTestConfig(t, base, "linux")
+	cfg.Detector = det
+	runAgent(t, cfg)
 
 	waitForLive(t, s, "linux")
 	det.attach()
 
-	client := newTestClient(t, testToken)
-	deadline := time.Now().Add(2 * time.Second)
-	for {
-		state, err := client.State(ctx, base)
+	waitFor(t, "server owner becomes linux", func() bool {
+		st, err := cl.State(t.Context(), base)
 		if err != nil {
 			t.Fatalf("state: %v", err)
 		}
-		if state.Owner == "linux" {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("server owner not linux: %+v", state)
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
+		return st.Owner == "linux"
+	})
 }
 
-// seedOwner makes id the owner on the server and records, in agent.json, that
-// the agent has followed that ownership: it starts as the owner or as a host
-// that was left, not as a fresh install.
-func seedOwner(t *testing.T, base, ownerID, statePath, agentLastOwner string) {
+// seedOwner makes ownerID the owner on the server and records, in agent.json,
+// that the agent has followed that ownership: it starts as the owner or as a
+// host that was left, not as a fresh install.
+func seedOwner(t *testing.T, cl *client.Client, base, ownerID, statePath, agentLastOwner string) {
 	t.Helper()
-	c := newTestClient(t, testToken)
-	if _, err := c.Claim(context.Background(), base, ownerID, true, false); err != nil {
+	if _, err := cl.Claim(t.Context(), base, ownerID, true, false); err != nil {
 		t.Fatalf("seed claim %s: %v", ownerID, err)
 	}
 	rec := state.AgentState{HandledOwner: agentLastOwner, HandledActivation: 1}
@@ -263,62 +231,48 @@ func seedOwner(t *testing.T, base, ownerID, statePath, agentLastOwner string) {
 }
 
 func TestAgentDeactivationPath(t *testing.T) {
-	s, srv := newAgentTestServer(t)
-	defer srv.Close()
-	base := agentTestBase(t, srv.URL)
-	client := newTestClient(t, testToken)
+	s, base, cl := newAgentTestServer(t)
 
-	statePath := filepath.Join(t.TempDir(), "agent.json")
-	seedOwner(t, base, "linux", statePath, "linux")
-
-	det := newFakeDetector()
 	runner := &recordingRunner{}
-	cfg := agentTestConfig(t, base, statePath, det, &fakeGuard{ok: true}, runner.run)
+	cfg := agentTestConfig(t, base, "linux")
+	cfg.Runner = runner.run
 	// Every deactivation command runs when ownership leaves.
 	cfg.Decider.OnDeactivation = append(cfg.Decider.OnDeactivation, []string{"switch", "usb"})
+	seedOwner(t, cl, base, "linux", cfg.AgentStatePath, "linux")
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	runAgent(ctx, t, cfg)
+	runAgent(t, cfg)
 	waitForLive(t, s, "linux")
 
 	// Nothing about the new owner is checked: not live, no cooldown.
-	if _, err := client.Claim(context.Background(), base, "other", true, false); err != nil {
+	if _, err := cl.Claim(t.Context(), base, "other", true, false); err != nil {
 		t.Fatalf("force claim other: %v", err)
 	}
 
-	waitForLastOwner(t, statePath, "other")
-	if calls := runner.Calls(); !slices.EqualFunc(calls, cfg.Decider.OnDeactivation, slices.Equal[[]string]) {
-		t.Fatalf("calls = %v, want the deactivation commands %v in order", calls, cfg.Decider.OnDeactivation)
+	waitForLastOwner(t, cfg.AgentStatePath, "other")
+	if calls := runner.Calls(); !slices.EqualFunc(calls, sortedCalls(cfg.Decider.OnDeactivation), slices.Equal[[]string]) {
+		t.Fatalf("calls = %v, want deactivation commands %v", calls, cfg.Decider.OnDeactivation)
 	}
 }
 
 // Ownership coming to this host runs --on-activation, and only that;
 // --on-deactivation commands are for the host losing ownership.
 func TestAgentActivationPath(t *testing.T) {
-	s, srv := newAgentTestServer(t)
-	defer srv.Close()
-	base := agentTestBase(t, srv.URL)
-	client := newTestClient(t, testToken)
+	s, base, cl := newAgentTestServer(t)
 
-	statePath := filepath.Join(t.TempDir(), "agent.json")
-	seedOwner(t, base, "other", statePath, "other")
-
-	det := newFakeDetector()
 	runner := &recordingRunner{}
-	cfg := agentTestConfig(t, base, statePath, det, &fakeGuard{ok: true}, runner.run)
+	cfg := agentTestConfig(t, base, "linux")
+	cfg.Runner = runner.run
 	cfg.Decider.OnActivation = [][]string{{"activate", "cmd"}, {"activate", "usb"}}
+	seedOwner(t, cl, base, "other", cfg.AgentStatePath, "other")
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	runAgent(ctx, t, cfg)
+	runAgent(t, cfg)
 	waitForLive(t, s, "linux")
 
-	if _, err := client.Claim(context.Background(), base, "linux", true, false); err != nil {
+	if _, err := cl.Claim(t.Context(), base, "linux", true, false); err != nil {
 		t.Fatalf("force claim linux: %v", err)
 	}
 
-	waitForLastOwner(t, statePath, "linux")
+	waitForLastOwner(t, cfg.AgentStatePath, "linux")
 	if calls := runner.Calls(); !slices.EqualFunc(calls, sortedCalls(cfg.Decider.OnActivation), slices.Equal[[]string]) {
 		t.Errorf("calls = %v, want exactly the activation commands %v", calls, cfg.Decider.OnActivation)
 	}
@@ -327,22 +281,17 @@ func TestAgentActivationPath(t *testing.T) {
 // An explicit retake against the current owner bumps activation and re-runs
 // its -A commands, whereas an attach-driven idempotent claim does not.
 func TestAgentReactivation(t *testing.T) {
-	s, srv := newAgentTestServer(t)
-	defer srv.Close()
-	base := agentTestBase(t, srv.URL)
-	client := newTestClient(t, testToken)
-
-	statePath := filepath.Join(t.TempDir(), "agent.json")
-	seedOwner(t, base, "linux", statePath, "linux")
+	s, base, cl := newAgentTestServer(t)
 
 	det := newFakeDetector()
 	runner := &recordingRunner{}
-	cfg := agentTestConfig(t, base, statePath, det, &fakeGuard{ok: true}, runner.run)
+	cfg := agentTestConfig(t, base, "linux")
+	cfg.Detector = det
+	cfg.Runner = runner.run
 	cfg.Decider.OnActivation = [][]string{{"activate", "cmd"}}
+	seedOwner(t, cl, base, "linux", cfg.AgentStatePath, "linux")
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	runAgent(ctx, t, cfg)
+	runAgent(t, cfg)
 	waitForLive(t, s, "linux")
 
 	// A receiver flap claims the bit it already holds: nothing runs.
@@ -352,41 +301,34 @@ func TestAgentReactivation(t *testing.T) {
 		t.Fatalf("an attach-driven claim ran %v", calls)
 	}
 
-	if _, err := client.Claim(context.Background(), base, "linux", false, true); err != nil {
+	if _, err := cl.Claim(t.Context(), base, "linux", false, true); err != nil {
 		t.Fatalf("retake: %v", err)
 	}
 	waitFor(t, "the activation commands run again", func() bool { return len(runner.Calls()) == 1 })
-	waitForRecord(t, statePath, func(as state.AgentState) bool { return as.HandledActivation == 2 })
+	waitForRecord(t, cfg.AgentStatePath, func(as state.AgentState) bool { return as.HandledActivation == 2 })
 }
 
 // A retry re-runs only the commands that failed: the peripheral the second
 // command already moved must not be chased again.
 func TestAgentRetryRunsOnlyFailedCommands(t *testing.T) {
-	s, srv := newAgentTestServer(t)
-	defer srv.Close()
-	base := agentTestBase(t, srv.URL)
-	client := newTestClient(t, testToken)
+	s, base, cl := newAgentTestServer(t)
 
-	statePath := filepath.Join(t.TempDir(), "agent.json")
-	seedOwner(t, base, "linux", statePath, "linux")
-
-	det := newFakeDetector()
 	// Attempt 1: switch display fails, switch usb succeeds. Attempt 2: switch
 	// display succeeds.
 	runner := &recordingRunner{fails: map[string][]error{"switch display": {errors.New("monitor still here")}}}
-	cfg := agentTestConfig(t, base, statePath, det, &fakeGuard{ok: true}, runner.run)
+	cfg := agentTestConfig(t, base, "linux")
+	cfg.Runner = runner.run
 	cfg.Decider.OnDeactivation = [][]string{{"switch", "display"}, {"switch", "usb"}}
+	seedOwner(t, cl, base, "linux", cfg.AgentStatePath, "linux")
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	runAgent(ctx, t, cfg)
+	runAgent(t, cfg)
 	waitForLive(t, s, "linux")
 
-	if _, err := client.Claim(context.Background(), base, "other", true, false); err != nil {
+	if _, err := cl.Claim(t.Context(), base, "other", true, false); err != nil {
 		t.Fatalf("force claim other: %v", err)
 	}
 
-	waitForLastOwner(t, statePath, "other")
+	waitForLastOwner(t, cfg.AgentStatePath, "other")
 	want := sortedCalls([][]string{cfg.Decider.OnDeactivation[0], cfg.Decider.OnDeactivation[1], cfg.Decider.OnDeactivation[0]})
 	if calls := runner.Calls(); !slices.EqualFunc(calls, want, slices.Equal[[]string]) {
 		t.Fatalf("calls = %v, want %v", calls, want)
@@ -396,16 +338,11 @@ func TestAgentRetryRunsOnlyFailedCommands(t *testing.T) {
 // take-screen and take-hid are built-in -A commands: they post this host's
 // declarations via POST /take and are never exec'd as child processes.
 func TestAgentTakeCommandsAreBuiltIn(t *testing.T) {
-	s, srv := newAgentTestServer(t)
-	defer srv.Close()
-	base := agentTestBase(t, srv.URL)
-	client := newTestClient(t, testToken)
-
-	statePath := filepath.Join(t.TempDir(), "agent.json")
-	seedOwner(t, base, "other", statePath, "other")
+	s, base, cl := newAgentTestServer(t)
 
 	runner := &recordingRunner{}
-	cfg := agentTestConfig(t, base, statePath, newFakeDetector(), &fakeGuard{ok: true}, runner.run)
+	cfg := agentTestConfig(t, base, "linux")
+	cfg.Runner = runner.run
 	cfg.Decider.OnActivation = [][]string{{"take-screen"}, {"take-hid"}, {"after", "takes"}}
 	cfg.Screens = []screen.Declaration{{Name: "LG HDR WQHD", Write: screen.Write{VCP: 0xF4, Source: 0x50, Value: 0xD0}}}
 	cfg.HIDs = []hidpp.Declaration{
@@ -414,18 +351,17 @@ func TestAgentTakeCommandsAreBuiltIn(t *testing.T) {
 	}
 	// The keyboard carried the gesture and is already here; the mouse is not.
 	cfg.HIDPresent = func(_ context.Context, tg hidpp.Target) (bool, error) { return tg.Slot == 1, nil }
+	seedOwner(t, cl, base, "other", cfg.AgentStatePath, "other")
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	runAgent(ctx, t, cfg)
+	runAgent(t, cfg)
 	waitForLive(t, s, "linux")
 
-	if _, err := client.Claim(context.Background(), base, "linux", true, false); err != nil {
+	if _, err := cl.Claim(t.Context(), base, "linux", true, false); err != nil {
 		t.Fatalf("force claim linux: %v", err)
 	}
-	waitForLastOwner(t, statePath, "linux")
+	waitForLastOwner(t, cfg.AgentStatePath, "linux")
 
-	st, err := client.State(ctx, base)
+	st, err := cl.State(t.Context(), base)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -445,20 +381,20 @@ func TestAgentTakeCommandsAreBuiltIn(t *testing.T) {
 // A take carrying an activation that is no longer current is rejected by the
 // server with 409 (client.ErrNotOwner), failing the take command.
 func TestAgentTakeUnderStaleActivationFails(t *testing.T) {
-	s, srv := newAgentTestServer(t)
-	defer srv.Close()
-	base := agentTestBase(t, srv.URL)
-	seedOwner(t, base, "linux", filepath.Join(t.TempDir(), "agent.json"), "linux")
+	s, base, cl := newAgentTestServer(t)
+	if _, err := cl.Claim(t.Context(), base, "linux", true, false); err != nil {
+		t.Fatal(err)
+	}
 
-	cfg := agentTestConfig(t, base, filepath.Join(t.TempDir(), "agent.json"), newFakeDetector(), &fakeGuard{ok: true}, (&recordingRunner{}).run)
+	cfg := agentTestConfig(t, base, "linux")
 	cfg.Screens = []screen.Declaration{{Name: "LG", Write: screen.Write{VCP: 0x60, Source: 0x51, Value: 0x0F}}}
-	a := &agent{cfg: cfg, results: make(chan model.Observation, 1)}
+	a := newAgent(cfg)
 
-	a.runCommands(context.Background(), []model.Command{{TakeScreen: 99}})
+	a.runCommands(t.Context(), []model.Command{{TakeScreen: 99}})
 	if err := (<-a.results).Ran.Results[0]; !errors.Is(err, client.ErrNotOwner) {
 		t.Fatalf("take under a stale activation: %v, want ErrNotOwner", err)
 	}
-	a.runCommands(context.Background(), []model.Command{{TakeScreen: 1}})
+	a.runCommands(t.Context(), []model.Command{{TakeScreen: 1}})
 	if err := (<-a.results).Ran.Results[0]; err != nil {
 		t.Fatalf("take under the current activation: %v", err)
 	}
@@ -471,56 +407,41 @@ func TestAgentTakeUnderStaleActivationFails(t *testing.T) {
 // live host had previously claimed and taken must claim ownership without
 // giving the screen or keyboard away to the previous owner first.
 func TestAgentStartupWithAttachedTriggerHoldsGiveAway(t *testing.T) {
-	s, srv := newAgentTestServer(t)
-	defer srv.Close()
-	base := agentTestBase(t, srv.URL)
-	c := newTestClient(t, testToken)
-	dir := t.TempDir()
-	linuxState, macState := filepath.Join(dir, "linux.json"), filepath.Join(dir, "mac.json")
-
-	// Seed mac as the current owner (activation 1) with screen + keyboard takes,
-	// while linux's agent.json still has HandledOwner="linux", HandledSeqs={}.
-	if _, err := c.Claim(context.Background(), base, "mac", true, false); err != nil {
-		t.Fatal(err)
-	}
-	if err := c.Take(context.Background(), base, "mac", 1, []state.Take{
-		{Kind: state.KindScreen, Name: "LG HDR WQHD", Input: "F4:50=D1"},
-		{Kind: state.KindHID, Name: "keyboard", Channel: 2},
-	}); err != nil {
-		t.Fatal(err)
-	}
-	if err := state.Save(macState, state.AgentState{HandledOwner: "mac", HandledActivation: 1}); err != nil {
-		t.Fatal(err)
-	}
-	if err := state.Save(linuxState, state.AgentState{HandledOwner: "linux", HandledActivation: 0}); err != nil {
-		t.Fatal(err)
-	}
-
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-
-	// Start mac first so s.Live["mac"] is true when linux connects.
-	mac := agentTestConfig(t, base, macState, newFakeDetector(), &fakeGuard{ok: true}, (&recordingRunner{}).run)
-	mac.ID = "mac"
-	mac.Decider = agentDeciderConfig("mac")
+	s, base, cl := newAgentTestServer(t)
+	mac := agentTestConfig(t, base, "mac")
 	mac.Decider.OnDeactivation = nil
-	mac.Resolver = discover.NewResolver(filepath.Join(t.TempDir(), "server"))
-	runAgent(ctx, t, mac)
-	waitForLive(t, s, "mac")
 
-	// Start linux with the trigger already attached at startup.
 	linuxDet := newFakeDetector()
 	linuxDet.initialAttached = true
 	linuxSeams := &fakeSeams{sendHere: true}
-	linuxRunner := &recordingRunner{}
-	linux := agentTestConfig(t, base, linuxState, linuxDet, &fakeGuard{ok: true}, linuxRunner.run)
+	linux := agentTestConfig(t, base, "linux")
+	linux.Detector = linuxDet
 	linux.Decider.OnActivation = [][]string{{"take-screen"}, {"take-hid"}}
 	linux.Screens = []screen.Declaration{{Name: "LG HDR WQHD", Write: screen.Write{VCP: 0xF4, Source: 0x50, Value: 0xD0}}}
 	linux.HIDs = []hidpp.Declaration{{Name: "keyboard", Target: hidpp.Target{VID: 0x046d, PID: 0xc548, Slot: 1}, Channel: 1}}
 	linux.WriteScreen, linux.SendHID, linux.HIDPresent = linuxSeams.writeScreen, linuxSeams.sendHID, func(context.Context, hidpp.Target) (bool, error) {
 		return true, nil
 	}
-	runAgent(ctx, t, linux)
+
+	// Seed mac as the current owner (activation 1) with screen + keyboard takes,
+	// while linux's agent.json still has HandledOwner="linux", HandledSeqs={}.
+	seedOwner(t, cl, base, "mac", mac.AgentStatePath, "mac")
+	if err := cl.Take(t.Context(), base, "mac", 1, []state.Take{
+		{Kind: state.KindScreen, Name: "LG HDR WQHD", Input: "F4:50=D1"},
+		{Kind: state.KindHID, Name: "keyboard", Channel: 2},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := state.Save(linux.AgentStatePath, state.AgentState{HandledOwner: "linux", HandledActivation: 0}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Start mac first so s.Live["mac"] is true when linux connects.
+	runAgent(t, mac)
+	waitForLive(t, s, "mac")
+
+	// Start linux with the trigger already attached at startup.
+	runAgent(t, linux)
 
 	waitFor(t, "linux claims and takes screen and keyboard", func() bool {
 		st := s.CurrentState()
@@ -537,51 +458,28 @@ func TestAgentStartupWithAttachedTriggerHoldsGiveAway(t *testing.T) {
 	}
 }
 
-// fakeSeams records the writes and sends, and answers from canned results.
+// fakeSeams records screen writes and HID sends, and returns canned results.
 type fakeSeams struct {
 	mu       sync.Mutex
 	writes   []string // "NAME VCP:SRC=VAL"
 	sends    []string // "VID:PID:SLOT channel"
 	writeErr error
-	hang     bool // writes block until their context is done
 	sendErr  error
-	sendHere bool            // the device is linked to this host before the send
-	present  map[string]bool // by target string
+	sendHere bool // the device is linked to this host before the send
 }
 
-func (f *fakeSeams) writeScreen(ctx context.Context, w screen.Write, name string) error {
+func (f *fakeSeams) writeScreen(_ context.Context, w screen.Write, name string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.writes = append(f.writes, name+" "+w.String())
-	if f.hang {
-		f.mu.Unlock()
-		<-ctx.Done()
-		f.mu.Lock()
-		return ctx.Err()
-	}
 	return f.writeErr
 }
 
 func (f *fakeSeams) sendHID(_ context.Context, tg hidpp.Target, channel uint8) (bool, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.sends = append(f.sends, tg.String()+" "+string(rune('0'+channel)))
+	f.sends = append(f.sends, fmt.Sprintf("%s %d", tg, channel))
 	return f.sendHere, f.sendErr
-}
-
-func (f *fakeSeams) here(_ context.Context, tg hidpp.Target) (bool, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	return f.present[tg.String()], nil
-}
-
-func (f *fakeSeams) setPresent(tg hidpp.Target, v bool) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	if f.present == nil {
-		f.present = map[string]bool{}
-	}
-	f.present[tg.String()] = v
 }
 
 func (f *fakeSeams) Writes() []string {
@@ -651,9 +549,9 @@ func TestGiveAwayAssignment(t *testing.T) {
 			if f == nil {
 				f = &fakeSeams{}
 			}
-			cfg := Config{WriteScreen: f.writeScreen, SendHID: f.sendHID, SwitchTimeout: time.Second}
-			a := &agent{cfg: cfg, hids: map[string]hidpp.Declaration{"mouse": mouse}}
-			got := a.giveAwayAssignment(context.Background(), c.assignment)
+			cfg := Config{WriteScreen: f.writeScreen, SendHID: f.sendHID, SwitchTimeout: time.Second, HIDs: []hidpp.Declaration{mouse}}
+			a := newAgent(cfg)
+			got := a.giveAwayAssignment(t.Context(), c.assignment)
 			switch {
 			case c.want == nil || errors.Is(c.want, model.ErrNotHere):
 				if !errors.Is(got, c.want) {
@@ -672,9 +570,12 @@ func TestGiveAwayAssignment(t *testing.T) {
 // A hung write is cancelled by --switch-timeout and reported as
 // errSwitchTimeout, so one stuck monitor cannot freeze the agent.
 func TestGiveAwayAssignmentTimesOut(t *testing.T) {
-	f := &fakeSeams{hang: true}
-	a := &agent{cfg: Config{WriteScreen: f.writeScreen, SwitchTimeout: 30 * time.Millisecond}}
-	got := a.giveAwayAssignment(context.Background(), state.Assignment{Kind: state.KindScreen, Name: "LG", Input: "60:51=0F"})
+	hang := func(ctx context.Context, _ screen.Write, _ string) error {
+		<-ctx.Done()
+		return ctx.Err()
+	}
+	a := newAgent(Config{WriteScreen: hang, SwitchTimeout: 30 * time.Millisecond})
+	got := a.giveAwayAssignment(t.Context(), state.Assignment{Kind: state.KindScreen, Name: "LG", Input: "60:51=0F"})
 	if !errors.Is(got, errSwitchTimeout) {
 		t.Fatalf("error = %v, want errSwitchTimeout", got)
 	}
@@ -686,29 +587,25 @@ func TestGiveAwayAssignmentTimesOut(t *testing.T) {
 func TestGiveAwayRunsInParallel(t *testing.T) {
 	release := make(chan struct{})
 	var inFlight, overlapped atomic.Int32
-	a := &agent{
-		cfg: Config{
-			SwitchTimeout: time.Minute,
-			WriteScreen: func(context.Context, screen.Write, string) error {
-				<-release
-				return nil
-			},
-			SendHID: func(_ context.Context, _ hidpp.Target, _ uint8) (bool, error) {
-				if inFlight.Add(1) > 1 {
-					overlapped.Store(1)
-				}
-				time.Sleep(10 * time.Millisecond)
-				inFlight.Add(-1)
-				return true, nil
-			},
+	a := newAgent(Config{
+		SwitchTimeout: time.Minute,
+		WriteScreen: func(context.Context, screen.Write, string) error {
+			<-release
+			return nil
 		},
-		decisions: make(chan model.Decision, 4),
-		results:   make(chan model.Observation, 1),
-		hids: map[string]hidpp.Declaration{
-			"keyboard": {Name: "keyboard", Target: hidpp.Target{VID: 0x046d, PID: 0xc548, Slot: 1}, Channel: 1},
-			"mouse":    {Name: "mouse", Target: hidpp.Target{VID: 0x046d, PID: 0xc548, Slot: 2}, Channel: 1},
+		SendHID: func(_ context.Context, _ hidpp.Target, _ uint8) (bool, error) {
+			if inFlight.Add(1) > 1 {
+				overlapped.Store(1)
+			}
+			time.Sleep(10 * time.Millisecond)
+			inFlight.Add(-1)
+			return true, nil
 		},
-	}
+		HIDs: []hidpp.Declaration{
+			{Name: "keyboard", Target: hidpp.Target{VID: 0x046d, PID: 0xc548, Slot: 1}, Channel: 1},
+			{Name: "mouse", Target: hidpp.Target{VID: 0x046d, PID: 0xc548, Slot: 2}, Channel: 1},
+		},
+	})
 	batch := []state.Assignment{
 		{Kind: state.KindScreen, Name: "LG", Assignee: "mac", Seq: 3, Input: "F4:50=D1"},
 		{Kind: state.KindHID, Name: "keyboard", Assignee: "mac", Seq: 3, Channel: 2},
@@ -766,13 +663,9 @@ func TestGiveAwayRunsInParallel(t *testing.T) {
 // A peripheral that fails its first send retries on its own RetrySpacing even
 // while a slow monitor write is still running in parallel.
 func TestAgentPeripheralRetriesDuringSlowScreen(t *testing.T) {
-	s, srv := newAgentTestServer(t)
-	defer srv.Close()
-	base := agentTestBase(t, srv.URL)
-	cl := newTestClient(t, testToken)
-	dir := t.TempDir()
-	linuxState := filepath.Join(dir, "linux.json")
-	if err := state.Save(linuxState, state.AgentState{HandledOwner: "mac", HandledActivation: 1}); err != nil {
+	s, base, cl := newAgentTestServer(t)
+	cfg := agentTestConfig(t, base, "linux")
+	if err := state.Save(cfg.AgentStatePath, state.AgentState{HandledOwner: "mac", HandledActivation: 1}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := cl.Claim(t.Context(), base, "mac", true, false); err != nil {
@@ -789,7 +682,6 @@ func TestAgentPeripheralRetriesDuringSlowScreen(t *testing.T) {
 	var screenStarted atomic.Bool
 	var sendAttempts atomic.Int32
 
-	cfg := agentTestConfig(t, base, linuxState, newFakeDetector(), &fakeGuard{ok: true}, (&recordingRunner{}).run)
 	cfg.Decider.RetrySpacing = 20 * time.Millisecond
 	cfg.HIDs = []hidpp.Declaration{{Name: "mouse", Target: hidpp.Target{VID: 0x046d, PID: 0xc548, Slot: 5}, Channel: 1}}
 	cfg.WriteScreen = func(ctx context.Context, _ screen.Write, _ string) error {
@@ -809,16 +701,18 @@ func TestAgentPeripheralRetriesDuringSlowScreen(t *testing.T) {
 	}
 
 	// Keep "mac" live via a background /wait loop so Linux's liveness gate passes.
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
+	ctx := t.Context()
+	macDone := make(chan struct{})
 	go func() {
+		defer close(macDone)
 		for ctx.Err() == nil {
 			_, _ = cl.Wait(ctx, base, s.CurrentState().Epoch, "mac")
 		}
 	}()
+	t.Cleanup(func() { <-macDone })
 	waitForLive(t, s, "mac")
 
-	runAgent(ctx, t, cfg)
+	runAgent(t, cfg)
 	waitFor(t, "screen write starts", screenStarted.Load)
 	waitFor(t, "mouse retries and succeeds while screen write is still blocked", func() bool {
 		return sendAttempts.Load() >= 2
@@ -828,7 +722,7 @@ func TestAgentPeripheralRetriesDuringSlowScreen(t *testing.T) {
 		t.Fatalf("arrived: %v", err)
 	}
 	close(releaseScreen)
-	waitForRecord(t, linuxState, func(as state.AgentState) bool {
+	waitForRecord(t, cfg.AgentStatePath, func(as state.AgentState) bool {
 		return as.HandledSeqs["screen/LG"] == 2 && as.HandledSeqs["hid/mouse"] == 2
 	})
 }
@@ -838,48 +732,44 @@ func TestAgentPeripheralRetriesDuringSlowScreen(t *testing.T) {
 // assignments through its fakes, and the Mac's arrival watcher reports the
 // mouse once it links.
 func TestAgentHandover(t *testing.T) {
-	s, srv := newAgentTestServer(t)
-	defer srv.Close()
-	base := agentTestBase(t, srv.URL)
-	client := newTestClient(t, testToken)
-	dir := t.TempDir()
-	linuxState, macState := filepath.Join(dir, "linux.json"), filepath.Join(dir, "mac.json")
-	seedOwner(t, base, "linux", linuxState, "linux")
-	if err := state.Save(macState, state.AgentState{HandledOwner: "linux", HandledActivation: 1}); err != nil {
-		t.Fatal(err)
-	}
+	s, base, cl := newAgentTestServer(t)
 
 	lgOnMac := screen.Write{VCP: 0xF4, Source: 0x50, Value: 0xD1}
 	mouseOnMac := hidpp.Target{VID: 0x046d, PID: 0xb035}
 	mouseOnLinux := hidpp.Target{VID: 0x046d, PID: 0xc548, Slot: 2}
 
 	linuxSeams, macSeams := &fakeSeams{sendHere: true}, &fakeSeams{}
-	linuxRunner, macRunner := &recordingRunner{}, &recordingRunner{}
+	var macMousePresent atomic.Bool
+	linuxRunner := &recordingRunner{}
 
-	linux := agentTestConfig(t, base, linuxState, newFakeDetector(), &fakeGuard{ok: true}, linuxRunner.run)
+	linux := agentTestConfig(t, base, "linux")
+	linux.Runner = linuxRunner.run
 	linux.Decider.OnDeactivation = [][]string{{"notify", "left"}}
-	linux.WriteScreen, linux.SendHID, linux.HIDPresent = linuxSeams.writeScreen, linuxSeams.sendHID, linuxSeams.here
+	linux.WriteScreen, linux.SendHID = linuxSeams.writeScreen, linuxSeams.sendHID
 	linux.HIDs = []hidpp.Declaration{{Name: "mouse", Target: mouseOnLinux, Channel: 1}}
 
-	mac := agentTestConfig(t, base, macState, newFakeDetector(), &fakeGuard{ok: true}, macRunner.run)
-	mac.ID = "mac"
-	mac.Decider = agentDeciderConfig("mac")
+	mac := agentTestConfig(t, base, "mac")
 	mac.Decider.OnDeactivation = nil
 	mac.Decider.OnActivation = [][]string{{"take-screen"}, {"take-hid"}}
 	mac.Screens = []screen.Declaration{{Name: "LG HDR WQHD", Write: lgOnMac}}
 	mac.HIDs = []hidpp.Declaration{{Name: "mouse", Target: mouseOnMac, Channel: 3}}
-	mac.WriteScreen, mac.SendHID, mac.HIDPresent = macSeams.writeScreen, macSeams.sendHID, macSeams.here
+	mac.WriteScreen, mac.SendHID = macSeams.writeScreen, macSeams.sendHID
+	mac.HIDPresent = func(_ context.Context, tg hidpp.Target) (bool, error) {
+		return tg == mouseOnMac && macMousePresent.Load(), nil
+	}
 	mac.ArrivalPoll, mac.ArrivalFor = 10*time.Millisecond, 5*time.Second
-	mac.Resolver = discover.NewResolver(filepath.Join(t.TempDir(), "server"))
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	runAgent(ctx, t, linux)
-	runAgent(ctx, t, mac)
+	seedOwner(t, cl, base, "linux", linux.AgentStatePath, "linux")
+	if err := state.Save(mac.AgentStatePath, state.AgentState{HandledOwner: "linux", HandledActivation: 1}); err != nil {
+		t.Fatal(err)
+	}
+
+	runAgent(t, linux)
+	runAgent(t, mac)
 	waitForLive(t, s, "linux")
 	waitForLive(t, s, "mac")
 
-	if _, err := client.Claim(ctx, base, "mac", false, false); err != nil {
+	if _, err := cl.Claim(t.Context(), base, "mac", false, false); err != nil {
 		t.Fatalf("mac claim: %v", err)
 	}
 
@@ -900,7 +790,7 @@ func TestAgentHandover(t *testing.T) {
 	}
 
 	// The mouse links on the Mac; its watcher reports it.
-	macSeams.setPresent(mouseOnMac, true)
+	macMousePresent.Store(true)
 	waitFor(t, "the mouse assignment arrives", func() bool {
 		for _, h := range s.CurrentState().Assignments {
 			if h.Kind == state.KindHID && h.Name == "mouse" && h.Arrived && h.Assignee == "mac" && h.Prev == "" {
@@ -911,7 +801,7 @@ func TestAgentHandover(t *testing.T) {
 	})
 
 	// Linux marks both assignments handled, and sends nothing more.
-	waitForRecord(t, linuxState, func(as state.AgentState) bool {
+	waitForRecord(t, linux.AgentStatePath, func(as state.AgentState) bool {
 		return as.HandledOwner == "mac" && len(as.HandledSeqs) == 2
 	})
 	time.Sleep(200 * time.Millisecond)
@@ -923,16 +813,24 @@ func TestAgentHandover(t *testing.T) {
 	}
 }
 
+func startArrivalWatch(t *testing.T, a *agent, states <-chan *state.ServerState) {
+	t.Helper()
+	ctx := t.Context()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_ = a.arrivalWatch(ctx, states)
+	}()
+	t.Cleanup(func() { <-done })
+}
+
 func TestArrivalWatcher(t *testing.T) {
-	s, srv := newAgentTestServer(t)
-	defer srv.Close()
-	base := agentTestBase(t, srv.URL)
-	client := newTestClient(t, testToken)
-	if _, err := client.Claim(context.Background(), base, "linux", true, false); err != nil {
+	s, base, cl := newAgentTestServer(t)
+	if _, err := cl.Claim(t.Context(), base, "linux", true, false); err != nil {
 		t.Fatal(err)
 	}
 	mouseT := hidpp.Target{VID: 0x046d, PID: 0xc548, Slot: 2}
-	if err := client.Take(context.Background(), base, "linux", 1, []state.Take{
+	if err := cl.Take(t.Context(), base, "linux", 1, []state.Take{
 		{Kind: state.KindHID, Name: "mouse", Channel: 1},
 		{Kind: state.KindHID, Name: "pen", Channel: 2}, // no local declaration
 	}); err != nil {
@@ -941,7 +839,7 @@ func TestArrivalWatcher(t *testing.T) {
 
 	var polls atomic.Int32
 	var present atomic.Bool
-	cfg := agentTestConfig(t, base, filepath.Join(t.TempDir(), "agent.json"), newFakeDetector(), &fakeGuard{ok: true}, (&recordingRunner{}).run)
+	cfg := agentTestConfig(t, base, "linux")
 	cfg.HIDs = []hidpp.Declaration{{Name: "mouse", Target: mouseT, Channel: 1}}
 	cfg.HIDPresent = func(_ context.Context, tg hidpp.Target) (bool, error) {
 		if tg != mouseT {
@@ -951,12 +849,10 @@ func TestArrivalWatcher(t *testing.T) {
 		return present.Load(), nil
 	}
 	cfg.ArrivalPoll, cfg.ArrivalFor = 10*time.Millisecond, 400*time.Millisecond
-	a := &agent{cfg: cfg, hids: map[string]hidpp.Declaration{"mouse": cfg.HIDs[0]}}
+	a := newAgent(cfg)
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
 	states := make(chan *state.ServerState, 1)
-	go func() { _ = a.arrivalWatch(ctx, states) }()
+	startArrivalWatch(t, a, states)
 	st := s.CurrentState()
 	states <- &st
 
@@ -985,27 +881,23 @@ func TestArrivalWatcher(t *testing.T) {
 }
 
 func TestArrivalWatcherGivesUp(t *testing.T) {
-	s, srv := newAgentTestServer(t)
-	defer srv.Close()
-	base := agentTestBase(t, srv.URL)
-	client := newTestClient(t, testToken)
-	if _, err := client.Claim(context.Background(), base, "linux", true, false); err != nil {
+	s, base, cl := newAgentTestServer(t)
+	if _, err := cl.Claim(t.Context(), base, "linux", true, false); err != nil {
 		t.Fatal(err)
 	}
-	if err := client.Take(context.Background(), base, "linux", 1, []state.Take{{Kind: state.KindHID, Name: "mouse", Channel: 1}}); err != nil {
+	if err := cl.Take(t.Context(), base, "linux", 1, []state.Take{{Kind: state.KindHID, Name: "mouse", Channel: 1}}); err != nil {
 		t.Fatal(err)
 	}
 
 	var polls atomic.Int32
-	cfg := agentTestConfig(t, base, filepath.Join(t.TempDir(), "agent.json"), newFakeDetector(), &fakeGuard{ok: true}, (&recordingRunner{}).run)
+	cfg := agentTestConfig(t, base, "linux")
 	cfg.HIDPresent = func(context.Context, hidpp.Target) (bool, error) { polls.Add(1); return false, nil }
+	cfg.HIDs = []hidpp.Declaration{{Name: "mouse"}}
 	cfg.ArrivalPoll, cfg.ArrivalFor = 10*time.Millisecond, 100*time.Millisecond
-	a := &agent{cfg: cfg, hids: map[string]hidpp.Declaration{"mouse": {Name: "mouse"}}}
+	a := newAgent(cfg)
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	states := make(chan *state.ServerState, 1)
-	go func() { _ = a.arrivalWatch(ctx, states) }()
+	states := make(chan *state.ServerState)
+	startArrivalWatch(t, a, states)
 	st := s.CurrentState()
 	states <- &st
 
@@ -1014,16 +906,19 @@ func TestArrivalWatcherGivesUp(t *testing.T) {
 	if n == 0 {
 		t.Fatal("never polled")
 	}
+	// A subsequent state carrying the same expired seq must not re-insert it.
+	stSame := st
+	states <- &stSame
 	time.Sleep(100 * time.Millisecond)
 	if got := polls.Load(); got != n {
 		t.Errorf("still polling %v after the window: %d -> %d", cfg.ArrivalFor, n, got)
 	}
-	// A new take of the name starts a new window.
-	if err := client.Take(context.Background(), base, "linux", 1, []state.Take{{Kind: state.KindHID, Name: "mouse", Channel: 2}}); err != nil {
+	// A new take of the name replaces the expired entry and starts a new window.
+	if err := cl.Take(t.Context(), base, "linux", 1, []state.Take{{Kind: state.KindHID, Name: "mouse", Channel: 2}}); err != nil {
 		t.Fatal(err)
 	}
-	st = s.CurrentState()
-	states <- &st
+	st2 := s.CurrentState()
+	states <- &st2
 	waitFor(t, "polling resumes for the new take", func() bool { return polls.Load() > n })
 }
 
@@ -1060,21 +955,17 @@ func waitForLastOwner(t *testing.T, statePath, want string) {
 }
 
 func TestAgentGuardsDown(t *testing.T) {
-	s, srv := newAgentTestServer(t)
-	defer srv.Close()
-	base := agentTestBase(t, srv.URL)
-
-	statePath := filepath.Join(t.TempDir(), "agent.json")
-	seedOwner(t, base, "other", statePath, "linux")
+	s, base, cl := newAgentTestServer(t)
 
 	det := newFakeDetector()
 	runner := &recordingRunner{}
-	guard := &fakeGuard{ok: false}
-	cfg := agentTestConfig(t, base, statePath, det, guard, runner.run)
+	cfg := agentTestConfig(t, base, "linux")
+	cfg.Detector = det
+	cfg.Guard = fakeGuard(false)
+	cfg.Runner = runner.run
+	seedOwner(t, cl, base, "other", cfg.AgentStatePath, "linux")
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	runAgent(ctx, t, cfg)
+	runAgent(t, cfg)
 
 	// This asserts an absence (no decisions while dormant); it cannot be
 	// event-driven. Sleep a small multiple of the injected guard poll.
@@ -1095,39 +986,37 @@ func TestAgentGuardsDown(t *testing.T) {
 }
 
 func TestAgentSwitchTimeout(t *testing.T) {
-	s, srv := newAgentTestServer(t)
-	defer srv.Close()
-	base := agentTestBase(t, srv.URL)
-	client := newTestClient(t, testToken)
+	s, base, cl := newAgentTestServer(t)
 
-	statePath := filepath.Join(t.TempDir(), "agent.json")
-	seedOwner(t, base, "linux", statePath, "linux")
-
-	det := newFakeDetector()
-	runner := newHungSwitchRunner()
-	cfg := agentTestConfig(t, base, statePath, det, &fakeGuard{ok: true}, runner.run)
+	var calls atomic.Int32
+	var firstCanceled atomic.Bool
+	cfg := agentTestConfig(t, base, "linux")
 	cfg.SwitchTimeout = 50 * time.Millisecond
+	cfg.Runner = func(ctx context.Context, argv []string) error {
+		if len(argv) == 0 || argv[0] != "switch" {
+			return nil
+		}
+		n := calls.Add(1)
+		<-ctx.Done()
+		if n == 1 {
+			firstCanceled.Store(true)
+		}
+		return ctx.Err()
+	}
+	seedOwner(t, cl, base, "linux", cfg.AgentStatePath, "linux")
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	runAgent(ctx, t, cfg)
+	runAgent(t, cfg)
 	waitForLive(t, s, "linux")
 
-	if _, err := client.Claim(context.Background(), base, "other", true, false); err != nil {
+	if _, err := cl.Claim(t.Context(), base, "other", true, false); err != nil {
 		t.Fatalf("force claim other: %v", err)
 	}
 
-	// Wait for the first switch to be attempted.
-	select {
-	case <-runner.called:
-	case <-time.After(2 * time.Second):
-		t.Fatal("switch runner not called")
-	}
-
+	waitFor(t, "first switch call", func() bool { return calls.Load() >= 1 })
 	// The agent must stay responsive: the timeout produces a result and the
 	// decider retries (SwitchRetries=1), so a second switch call arrives.
-	waitFor(t, "a second switch call", func() bool { return runner.SwitchCalls() >= 2 })
-	if !runner.firstCtxCanceled() {
+	waitFor(t, "a second switch call", func() bool { return calls.Load() >= 2 })
+	if !firstCanceled.Load() {
 		t.Error("first switch context was not canceled by timeout")
 	}
 }
@@ -1140,8 +1029,8 @@ func TestTimingOrdering(t *testing.T) {
 }
 
 func TestBackoff(t *testing.T) {
-	b := newBackoff()
-	for i := 0; i < 100; i++ {
+	b := newBackoff(backoffBase)
+	for range 100 {
 		if d := b.next(); d < 0 || d > backoffCap {
 			t.Fatalf("next() = %v, out of [0, %v]", d, backoffCap)
 		}
@@ -1157,86 +1046,534 @@ func TestBackoff(t *testing.T) {
 		t.Fatalf("next() after reset = %v, want <= %v", d, backoffBase)
 	}
 
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
 	if err := b.wait(ctx); !errors.Is(err, context.Canceled) {
 		t.Fatalf("wait on cancelled ctx = %v, want context.Canceled", err)
 	}
 }
 
-// hungSwitchRunner blocks on switch commands until their context is canceled,
-// recording whether the first such context was canceled.
-type hungSwitchRunner struct {
-	mu                sync.Mutex
-	called            chan struct{}
-	switchCalls       int
-	firstCtxCanceled_ bool
-}
-
-func newHungSwitchRunner() *hungSwitchRunner {
-	return &hungSwitchRunner{called: make(chan struct{})}
-}
-
-func (r *hungSwitchRunner) run(ctx context.Context, argv []string) error {
-	if len(argv) == 0 || argv[0] != "switch" {
-		return nil
-	}
-
-	r.mu.Lock()
-	r.switchCalls++
-	calls := r.switchCalls
-	r.mu.Unlock()
-	if calls == 1 {
-		close(r.called)
-	}
-
-	<-ctx.Done()
-
-	r.mu.Lock()
-	if calls == 1 {
-		r.firstCtxCanceled_ = true
-	}
-	r.mu.Unlock()
-	return ctx.Err()
-}
-
-func (r *hungSwitchRunner) SwitchCalls() int {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	return r.switchCalls
-}
-
-func (r *hungSwitchRunner) firstCtxCanceled() bool {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	return r.firstCtxCanceled_
-}
-
 func waitForLive(t *testing.T, s *server.Server, id string) {
 	t.Helper()
-	deadline := time.Now().Add(time.Second)
-	for {
-		st := s.CurrentState()
-		if st.Live[id] {
-			return
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("waiter %q never registered", id)
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
+	waitFor(t, fmt.Sprintf("waiter %q registered", id), func() bool {
+		return s.CurrentState().Live[id]
+	})
 }
 
 // A declaration without host=N is watched and given away, never taken:
 // take-hid does not post it.
 func TestHIDTakesSkipDevicesWithoutChannel(t *testing.T) {
-	a := &agent{cfg: Config{HIDs: []hidpp.Declaration{
+	a := newAgent(Config{HIDs: []hidpp.Declaration{
 		{Name: "keyboard", Target: hidpp.Target{VID: 0x1532, PID: 0x0285}},
 		{Name: "mouse", Target: hidpp.Target{VID: 0x046d, PID: 0xc548, Slot: 2}, Channel: 2},
-	}}}
-	got := a.hidTakes(context.Background())
+	}})
+	got := a.hidTakes(t.Context())
 	want := []state.Take{{Kind: state.KindHID, Name: "mouse", Channel: 2}}
 	if !slices.Equal(got, want) {
 		t.Errorf("hidTakes = %+v, want %+v", got, want)
 	}
+}
+
+// pipeAddr satisfies net.Addr for in-memory net.Pipe listeners.
+type pipeAddr string
+
+func (a pipeAddr) Network() string { return "pipe" }
+func (a pipeAddr) String() string  { return string(a) }
+
+// pipeListener is an in-memory net.Listener backed by net.Pipe so http.Server
+// and http.Client communicate entirely inside a testing/synctest bubble.
+type pipeListener struct {
+	addr   pipeAddr
+	conns  chan net.Conn
+	closed chan struct{}
+	once   sync.Once
+}
+
+func (l *pipeListener) Accept() (net.Conn, error) {
+	select {
+	case c := <-l.conns:
+		return c, nil
+	case <-l.closed:
+		return nil, net.ErrClosed
+	}
+}
+
+func (l *pipeListener) DialContext(ctx context.Context, _, _ string) (net.Conn, error) {
+	clientConn, serverConn := net.Pipe()
+	select {
+	case l.conns <- serverConn:
+		return clientConn, nil
+	case <-l.closed:
+		_ = clientConn.Close()
+		_ = serverConn.Close()
+		return nil, net.ErrClosed
+	case <-ctx.Done():
+		_ = clientConn.Close()
+		_ = serverConn.Close()
+		return nil, ctx.Err()
+	}
+}
+
+func (l *pipeListener) Close() error {
+	l.once.Do(func() { close(l.closed) })
+	return nil
+}
+
+func (l *pipeListener) Addr() net.Addr { return l.addr }
+
+func startPipeTLSServer(t *testing.T, addr string, h http.Handler) *pipeListener {
+	t.Helper()
+	tlsCfg, err := identity.ServerTLSConfig(testToken)
+	if err != nil {
+		t.Fatalf("ServerTLSConfig: %v", err)
+	}
+	ln := &pipeListener{
+		addr:   pipeAddr(addr),
+		conns:  make(chan net.Conn),
+		closed: make(chan struct{}),
+	}
+	baseCtx := t.Context()
+	srv := &http.Server{
+		Handler:     h,
+		BaseContext: func(net.Listener) context.Context { return baseCtx },
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_ = srv.Serve(tls.NewListener(ln, tlsCfg))
+	}()
+	t.Cleanup(func() {
+		_ = srv.Shutdown(context.Background())
+		<-done
+	})
+	return ln
+}
+
+func pipeDialer(lns ...*pipeListener) func(context.Context, string, string) (net.Conn, error) {
+	byAddr := make(map[string]*pipeListener, len(lns))
+	for _, ln := range lns {
+		byAddr[string(ln.addr)] = ln
+	}
+	return func(ctx context.Context, network, addr string) (net.Conn, error) {
+		ln, ok := byAddr[addr]
+		if !ok {
+			return nil, fmt.Errorf("unknown test server %q", addr)
+		}
+		return ln.DialContext(ctx, network, addr)
+	}
+}
+
+func newPipeClient(t *testing.T, wrap func(*http.Transport) http.RoundTripper, lns ...*pipeListener) *client.Client {
+	t.Helper()
+	tr, err := client.NewTransport(testToken)
+	if err != nil {
+		t.Fatalf("NewTransport: %v", err)
+	}
+	t.Cleanup(tr.CloseIdleConnections)
+	tr.DialContext = pipeDialer(lns...)
+	var rt http.RoundTripper = tr
+	if wrap != nil {
+		rt = wrap(tr)
+	}
+	return client.NewWithTransport(rt)
+}
+
+type roundTripperFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripperFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+// advanceBubbleToCertValidity moves synctest's 2000-01-01 fake clock into
+// identity's certificate validity window (2026-2126).
+func advanceBubbleToCertValidity() {
+	if d := time.Until(time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC)); d > 0 {
+		time.Sleep(d)
+	}
+}
+
+func TestWatchRecovery(t *testing.T) {
+	dir := t.TempDir()
+	synctest.Test(t, func(t *testing.T) {
+		advanceBubbleToCertValidity()
+
+		var waitCalls, stateCalls atomic.Int32
+		srv := startPipeTLSServer(t, "srv:443", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/state" {
+				n := stateCalls.Add(1)
+				if n == 3 { // times out inside poll after the second wait wakes
+					<-r.Context().Done()
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(state.ServerState{
+					Owner: "linux", Epoch: int64(n), Activation: int64(n), Live: map[string]bool{"linux": true},
+				})
+				return
+			}
+			if waitCalls.Load() == 2 { // wakes poll so state call 3 runs and times out
+				w.WriteHeader(http.StatusOK)
+				return
+			}
+			<-r.Context().Done() // first wait times out; later waits block until cancel
+		}))
+
+		cl := newPipeClient(t, func(base *http.Transport) http.RoundTripper {
+			return roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+				if req.URL.Path == "/wait" && waitCalls.Add(1) == 3 {
+					// Simulate host sleep jumping the wall clock past
+					// 2*WaitClientTimeout and breaking the wait socket.
+					time.Sleep(2*client.WaitClientTimeout + time.Second)
+					return nil, errors.New("connection reset after sleep")
+				}
+				return base.RoundTrip(req)
+			})
+		}, srv)
+
+		a := newAgent(Config{
+			ID:             "linux",
+			ExplicitServer: "srv:443",
+			Client:         cl,
+			Resolver:       discover.NewResolver(filepath.Join(dir, "server")),
+		})
+
+		ctx, cancel := context.WithCancel(t.Context())
+		stateCh, done := make(chan *state.ServerState, 8), make(chan error, 1)
+		joined := false
+		go func() { done <- a.watch(ctx, stateCh) }()
+		defer func() {
+			cancel()
+			if !joined {
+				<-done
+			}
+		}()
+		for _, wantEpoch := range []int64{1, 0, 2, 0, 4, 0, 5} {
+			select {
+			case st := <-stateCh:
+				var got int64
+				if st != nil {
+					got = st.Epoch
+				}
+				if got != wantEpoch {
+					t.Fatalf("epoch = %d, want %d", got, wantEpoch)
+				}
+			case err := <-done:
+				joined = true
+				t.Fatalf("watch exited early: %v", err)
+			}
+		}
+		cancel()
+		err := <-done
+		joined = true
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("watch = %v, want context.Canceled", err)
+		}
+		// Verify directly that a sleep wall-clock jump on a wait error returns errSleepDetected.
+		waitCalls.Store(2)
+		if err := a.poll(t.Context(), stateCh, a.cfg.ExplicitServer, 1); !errors.Is(err, errSleepDetected) {
+			t.Fatalf("poll = %v, want errSleepDetected", err)
+		}
+	})
+}
+
+type detectorFunc func(context.Context, chan<- bool) error
+
+func (f detectorFunc) Run(ctx context.Context, ch chan<- bool) error { return f(ctx, ch) }
+
+type guardFunc func(context.Context) (bool, string)
+
+func (f guardFunc) OK(ctx context.Context) (bool, string) { return f(ctx) }
+
+func TestDetectorLoopRetries(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+
+		var (
+			calls     int
+			lastExit  time.Time
+			nilSleeps time.Duration
+		)
+		const (
+			quickFails     = 7  // saturates backoff to backoffCap (30 s)
+			healthyErrRuns = 4  // each must reset backoff so next sleep <= backoffBase
+			healthyNilRuns = 4  // healthy run before nil exit must also reset backoff
+			quickNilRuns   = 20 // immediate nil exits must back off, not reset
+		)
+		det := detectorFunc(func(_ context.Context, attach chan<- bool) error {
+			now := time.Now()
+			gap := now.Sub(lastExit)
+			calls++
+			switch {
+			case calls == 1:
+				lastExit = now
+				return fmt.Errorf("probe: %w", context.DeadlineExceeded)
+			case calls == 2:
+				lastExit = now
+				return fmt.Errorf("sub-op: %w", context.Canceled)
+			case calls <= quickFails:
+				lastExit = now
+				return errors.New("transient failure")
+			case calls <= quickFails+healthyErrRuns:
+				if calls > quickFails+1 && gap > backoffBase {
+					t.Errorf("call %d waited %v after healthy error exit, want <= %v", calls, gap, backoffBase)
+				}
+				time.Sleep(detectorHealthyAfter)
+				lastExit = time.Now()
+				return errors.New("unplugged")
+			case calls <= quickFails+healthyErrRuns+healthyNilRuns:
+				if gap > backoffBase {
+					t.Errorf("call %d waited %v after healthy exit, want <= %v", calls, gap, backoffBase)
+				}
+				time.Sleep(detectorHealthyAfter)
+				lastExit = time.Now()
+				return nil
+			case calls <= quickFails+healthyErrRuns+healthyNilRuns+quickNilRuns:
+				if calls == quickFails+healthyErrRuns+healthyNilRuns+1 {
+					if gap > backoffBase {
+						t.Errorf("call %d waited %v after healthy nil exit, want <= %v", calls, gap, backoffBase)
+					}
+				} else {
+					nilSleeps += gap
+				}
+				lastExit = now
+				return nil // unexpected immediate exit backs off instead of resetting
+			default:
+				nilSleeps += gap
+				if nilSleeps <= time.Duration(quickNilRuns)*backoffBase {
+					t.Errorf("accumulated sleep over %d immediate nil exits = %v, want > %v (backoff did not grow)",
+						quickNilRuns, nilSleeps, time.Duration(quickNilRuns)*backoffBase)
+				}
+				attach <- true
+				cancel()
+				return nil
+			}
+		})
+		a := newAgent(Config{Detector: det})
+		ch := make(chan bool, 1)
+		wantCalls := quickFails + healthyErrRuns + healthyNilRuns + quickNilRuns + 1
+		if err := a.detectorLoop(ctx, ch); !errors.Is(err, context.Canceled) || calls != wantCalls || len(ch) != 1 || !<-ch {
+			t.Fatalf("detectorLoop = %v, calls = %d (want %d), attach len = %d", err, calls, wantCalls, len(ch))
+		}
+	})
+}
+
+func TestLoopDispatchSurvivesGenerationCancel(t *testing.T) {
+	dir := t.TempDir()
+	synctest.Test(t, func(t *testing.T) {
+		advanceBubbleToCertValidity()
+
+		statePath := filepath.Join(dir, "agent.json")
+		rec := state.AgentState{HandledOwner: "mac", HandledActivation: 1}
+		decCfg := agentDeciderConfig("linux")
+		m, err := model.NewDecider(*decCfg, &rec)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		s := server.NewServer(filepath.Join(dir, "server.json"), testToken)
+		s.SetWaiterCount("mac", 1)
+		srv := startPipeTLSServer(t, "srv:443", s.Handler())
+		cl := newPipeClient(t, nil, srv)
+		lgTake := []state.Take{{Kind: state.KindScreen, Name: "LG", Input: "F4:50=D1"}}
+		if _, err := cl.Claim(t.Context(), "srv:443", "mac", true, false); err != nil {
+			t.Fatal(err)
+		}
+		if err := cl.Take(t.Context(), "srv:443", "mac", 1, lgTake); err != nil {
+			t.Fatal(err)
+		}
+
+		var guardOK atomic.Bool
+		guardOK.Store(true)
+		seams := &fakeSeams{}
+		a := newAgent(Config{
+			ID:             "linux",
+			ExplicitServer: "srv:443",
+			Client:         cl,
+			Resolver:       discover.NewResolver(filepath.Join(dir, "server")),
+			Detector:       detectorFunc(func(ctx context.Context, ch chan<- bool) error { ch <- false; <-ctx.Done(); return nil }),
+			Guard:          guardFunc(func(context.Context) (bool, string) { return guardOK.Load(), "down" }),
+			GuardPoll:      50 * time.Millisecond,
+			AgentStatePath: statePath,
+			WriteScreen:    seams.writeScreen,
+			SwitchTimeout:  time.Second,
+		})
+		for range cap(a.decisions) { // fill decisions so dispatch blocks after m.Decide commits seq 2
+			a.decisions <- model.Decision{}
+		}
+
+		runCtx, cancelRun := context.WithCancel(t.Context())
+		var wg sync.WaitGroup
+		defer func() {
+			cancelRun()
+			wg.Wait()
+		}()
+
+		gen1Done := make(chan error, 1)
+		wg.Go(func() { gen1Done <- a.generation(runCtx, m) })
+		synctest.Wait()
+
+		// Flip guard down so generation 1 cancels while dispatch is blocked.
+		guardOK.Store(false)
+		time.Sleep(a.cfg.GuardPoll)
+		synctest.Wait()
+		select {
+		case err := <-gen1Done:
+			t.Fatalf("gen1 aborted dispatch on generation cancel: %v", err)
+		default:
+		}
+
+		wg.Go(func() { _ = a.workerLoop(runCtx) })
+		if err := <-gen1Done; !errors.Is(err, errGuardsDown) {
+			t.Fatalf("gen1 = %v, want errGuardsDown", err)
+		}
+
+		// Gen 2 reuses m: it must settle seq 2 and still process a new take (seq 4 after retake).
+		if _, err := cl.Claim(t.Context(), "srv:443", "mac", true, true); err != nil {
+			t.Fatal(err)
+		}
+		if err := cl.Take(t.Context(), "srv:443", "mac", 2, lgTake); err != nil {
+			t.Fatal(err)
+		}
+		guardOK.Store(true)
+		wg.Go(func() { _ = a.generation(runCtx, m) })
+		synctest.Wait()
+		var as state.AgentState
+		if err := state.Load(statePath, &as); err != nil || as.HandledSeqs["screen/LG"] != 2 {
+			t.Fatalf("after seq 2: state=%+v err=%v", as, err)
+		}
+		time.Sleep(decCfg.Cooldown + time.Millisecond)
+		synctest.Wait()
+		if err := state.Load(statePath, &as); err != nil || as.HandledSeqs["screen/LG"] != 4 {
+			t.Fatalf("after seq 4: state=%+v err=%v", as, err)
+		}
+		if got := len(seams.Writes()); got != 2 {
+			t.Fatalf("writes = %d, want 2", got)
+		}
+
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		if err := (&agent{decisions: make(chan model.Decision)}).dispatch(ctx, model.Decision{Notify: true}); !errors.Is(err, context.Canceled) {
+			t.Fatalf("dispatch on cancelled runCtx = %v, want context.Canceled", err)
+		}
+	})
+}
+
+func TestCandidateResolution(t *testing.T) {
+	setup := func(t *testing.T, firstHandler http.HandlerFunc) (*server.Server, *client.Client, *agent, *[]string) {
+		t.Helper()
+		dir := t.TempDir()
+		advanceBubbleToCertValidity()
+
+		s := server.NewServer(filepath.Join(dir, "state.json"), testToken)
+		s.SetWaiterCount("linux", 1)
+		liveSrv := startPipeTLSServer(t, "live:443", s.Handler())
+		firstSrv := startPipeTLSServer(t, "first:443", firstHandler)
+		cl := newPipeClient(t, nil, firstSrv, liveSrv)
+
+		var yielded []string
+		a := newAgent(Config{
+			ID: "linux", Client: cl, SwitchTimeout: time.Second,
+			Resolver:   discover.NewResolver(filepath.Join(dir, "server")),
+			HIDs:       []hidpp.Declaration{{Name: "mouse"}},
+			HIDPresent: func(context.Context, hidpp.Target) (bool, error) { return true, nil },
+		})
+		a.resolveFn = func(ctx context.Context) iter.Seq[string] {
+			return func(yield func(string) bool) {
+				for _, addr := range []string{"first:443", "live:443"} {
+					if ctx.Err() != nil {
+						return
+					}
+					yielded = append(yielded, addr)
+					if !yield(addr) {
+						return
+					}
+				}
+			}
+		}
+		return s, cl, a, &yielded
+	}
+
+	t.Run("hanging candidate fails over for claim and arrival", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			s, cl, a, _ := setup(t, func(w http.ResponseWriter, r *http.Request) {
+				_, _ = io.Copy(io.Discard, r.Body)
+				<-r.Context().Done()
+			})
+			ctx := t.Context()
+			a.claim(ctx, "linux")
+			if got := s.CurrentState().Owner; got != "linux" {
+				t.Fatalf("owner = %q, want linux", got)
+			}
+			take := []state.Take{{Kind: state.KindHID, Name: "mouse", Channel: 1}}
+			if err := cl.Take(ctx, "live:443", "linux", 1, take); err != nil {
+				t.Fatal(err)
+			}
+			w := newArrivals(a)
+			st := s.CurrentState()
+			w.track(time.Now(), &st)
+			w.poll(ctx)
+			if got := s.CurrentState().Assignments; len(got) != 1 || !got[0].Arrived {
+				t.Fatalf("assignments = %+v, want mouse arrived", got)
+			}
+		})
+	})
+
+	t.Run("permanent 4xx aborts claim without failover or retry", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			_, _, a, yielded := setup(t, func(w http.ResponseWriter, r *http.Request) {
+				http.Error(w, "rejected", http.StatusBadRequest)
+			})
+			a.claim(t.Context(), "linux")
+			if !slices.Equal(*yielded, []string{"first:443"}) {
+				t.Fatalf("400 claim tried %v, want only first:443 once", *yielded)
+			}
+		})
+	})
+
+	t.Run("ErrNoLiveAgent skips remaining candidates and retries after backoff", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			var first atomic.Bool
+			first.Store(true)
+			_, _, a, yielded := setup(t, func(w http.ResponseWriter, r *http.Request) {
+				if first.CompareAndSwap(true, false) {
+					http.Error(w, `{"error":"no live agent for linux"}`, http.StatusBadRequest)
+					return
+				}
+				_, _ = io.WriteString(w, `{"changed":false}`)
+			})
+			a.claim(t.Context(), "linux")
+			if !slices.Equal(*yielded, []string{"first:443", "first:443"}) {
+				t.Fatalf("ErrNoLiveAgent claim tried %v, want [first:443 first:443]", *yielded)
+			}
+		})
+	})
+
+	t.Run("eachServer stops on 4xx and fails over on 5xx", func(t *testing.T) {
+		for _, status := range []int{http.StatusBadRequest, http.StatusConflict, http.StatusInternalServerError} {
+			t.Run(http.StatusText(status), func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					s, cl, a, _ := setup(t, func(w http.ResponseWriter, r *http.Request) {
+						http.Error(w, "rejected", status)
+					})
+					ctx := t.Context()
+					if _, err := cl.Claim(ctx, "live:443", "linux", true, false); err != nil {
+						t.Fatal(err)
+					}
+					take := []state.Take{{Kind: state.KindHID, Name: "mouse", Channel: 1}}
+					var tries int
+					err := a.eachServer(ctx, func(ctx context.Context, base string) error {
+						tries++
+						return cl.Take(ctx, base, "linux", 1, take)
+					})
+					is4xx := status < 500
+					wantTries := 2
+					if is4xx {
+						wantTries = 1
+					}
+					if tries != wantTries || is4xx != client.IsClientError(err) || (status == http.StatusConflict && !errors.Is(err, client.ErrNotOwner)) || (!is4xx && err != nil) {
+						t.Fatalf("status %d: tries=%d (want %d), err=%v (state=%+v)", status, tries, wantTries, err, s.CurrentState())
+					}
+				})
+			})
+		}
+	})
 }

@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-// agent.go: connect agent — supervisor, generations, decision loop and claims.
+// agent.go: supervisor, generations, decision loop, and claims.
 //
 // Invariants this package maintains:
 //
@@ -36,6 +36,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"iter"
 	"log/slog"
 	"math"
 	"math/rand/v2"
@@ -51,9 +52,10 @@ import (
 	"golang.org/x/sync/errgroup"
 )
 
-// DefaultSwitchTimeout bounds one --on-activation or --on-deactivation command
-// run, and one write giving an assignment away, so a hung I²C write cannot
-// freeze the agent.
+// DefaultSwitchTimeout bounds one --on-activation, --on-deactivation, or
+// --notify-cmd command run, one write giving an assignment away, and one
+// HIDPresent poll, so a hung I²C write or child process cannot freeze the
+// agent.
 const DefaultSwitchTimeout = 30 * time.Second
 
 const (
@@ -71,6 +73,10 @@ const (
 	backoffBase = 1 * time.Second
 	backoffCap  = 30 * time.Second
 
+	// detectorHealthyAfter is how long a detector run must stay up before a
+	// subsequent failure resets its restart backoff back to base.
+	detectorHealthyAfter = backoffCap
+
 	// defaultGuardPoll is how often guardWatch checks the Guard.
 	defaultGuardPoll = 15 * time.Second
 )
@@ -81,9 +87,7 @@ type backoff struct {
 	cur  time.Duration
 }
 
-func newBackoff() *backoff { return newBackoffWithBase(backoffBase) }
-
-func newBackoffWithBase(base time.Duration) *backoff {
+func newBackoff(base time.Duration) *backoff {
 	return &backoff{base: base, cur: base}
 }
 
@@ -92,21 +96,18 @@ func newBackoffWithBase(base time.Duration) *backoff {
 func (b *backoff) next() time.Duration {
 	d := b.cur
 	if b.cur < backoffCap {
-		b.cur *= 2
-		if b.cur > backoffCap {
-			b.cur = backoffCap
-		}
+		b.cur = min(b.cur*2, backoffCap)
 	}
 	return time.Duration(rand.Int64N(int64(d) + 1))
 }
 
 func (b *backoff) reset() { b.cur = b.base }
 
-// wait sleeps for the next backoff interval or returns ctx.Err().
+// wait sleeps for the next backoff interval or returns context.Cause(ctx).
 func (b *backoff) wait(ctx context.Context) error {
 	select {
 	case <-ctx.Done():
-		return ctx.Err()
+		return context.Cause(ctx)
 	case <-time.After(b.next()):
 		return nil
 	}
@@ -128,16 +129,13 @@ type Guard interface {
 }
 
 // Runner executes one argv slice and reports the exit status: nil on exit 0,
-// an error wrapping *exec.ExitError otherwise. It is a func type rather than
-// an interface because production has one implementation (platform.Run) and
-// tests inject a fake function directly. Child output is captured and attached
-// to the error, never streamed.
+// an error wrapping *exec.ExitError otherwise. Child output is captured and
+// attached to the error, never streamed. Implemented by platform.Run.
 type Runner func(ctx context.Context, argv []string) error
 
 // ScreenWriter writes w to the attached monitor named name, once. It returns
 // screen.ErrNoDisplay when no attached monitor has that name. Implemented by
-// screen.Write.Do; a func type rather than an interface for the same reason as
-// Runner.
+// screen.Write.Do.
 type ScreenWriter func(ctx context.Context, w screen.Write, name string) error
 
 // DeviceSender sends a HID++ device to an Easy-Switch channel. sent is false,
@@ -182,39 +180,22 @@ type Config struct {
 	Resolver    *discover.Resolver
 }
 
-func (c Config) switchTimeoutOrDefault() time.Duration {
-	if c.SwitchTimeout > 0 {
-		return c.SwitchTimeout
+func (c *Config) applyDefaults() {
+	if c.SwitchTimeout <= 0 {
+		c.SwitchTimeout = DefaultSwitchTimeout
 	}
-	return DefaultSwitchTimeout
-}
-
-func (c Config) guardPollOrDefault() time.Duration {
-	if c.GuardPoll > 0 {
-		return c.GuardPoll
+	if c.GuardPoll <= 0 {
+		c.GuardPoll = defaultGuardPoll
 	}
-	return defaultGuardPoll
-}
-
-func (c Config) arrivalPollOrDefault() time.Duration {
-	if c.ArrivalPoll > 0 {
-		return c.ArrivalPoll
+	if c.BackoffBase <= 0 {
+		c.BackoffBase = backoffBase
 	}
-	return DefaultArrivalPoll
-}
-
-func (c Config) arrivalForOrDefault() time.Duration {
-	if c.ArrivalFor > 0 {
-		return c.ArrivalFor
+	if c.ArrivalPoll <= 0 {
+		c.ArrivalPoll = DefaultArrivalPoll
 	}
-	return DefaultArrivalFor
-}
-
-func (c Config) backoffBaseOrDefault() time.Duration {
-	if c.BackoffBase > 0 {
-		return c.BackoffBase
+	if c.ArrivalFor <= 0 {
+		c.ArrivalFor = DefaultArrivalFor
 	}
-	return backoffBase
 }
 
 // agent runs the connect loop until ctx is cancelled.
@@ -226,11 +207,72 @@ type agent struct {
 
 	// hids indexes the local device declarations by name.
 	hids map[string]hidpp.Declaration
+
+	// resolveFn overrides cfg.Resolver.Resolve in tests that exercise
+	// multi-candidate failover without mDNS.
+	resolveFn func(context.Context) iter.Seq[string]
+}
+
+func newAgent(cfg Config) *agent {
+	cfg.applyDefaults()
+	a := &agent{
+		cfg:       cfg,
+		claims:    make(chan string),
+		decisions: make(chan model.Decision, 4),
+		results:   make(chan model.Observation, 1),
+		hids:      make(map[string]hidpp.Declaration, len(cfg.HIDs)),
+	}
+	for _, d := range cfg.HIDs {
+		a.hids[d.Name] = d
+	}
+	return a
+}
+
+func (a *agent) resolve(ctx context.Context) iter.Seq[string] {
+	if a.resolveFn != nil {
+		return a.resolveFn(ctx)
+	}
+	return a.cfg.Resolver.Resolve(ctx, a.cfg.ExplicitServer, a.cfg.KeyFP)
+}
+
+func (a *agent) saveServer(base string) {
+	if a.cfg.Resolver != nil {
+		a.cfg.Resolver.Save(base)
+	}
 }
 
 // newBackoff returns a backoff using the configured base.
 func (a *agent) newBackoff() *backoff {
-	return newBackoffWithBase(a.cfg.backoffBaseOrDefault())
+	return newBackoff(a.cfg.BackoffBase)
+}
+
+// eachServer calls fn against the candidates the resolver yields, each under
+// its own stateTimeout, until one answers. Any 4xx refusal (including
+// ErrNotOwner and ErrNoLiveAgent) ends the iteration immediately: another
+// candidate would be the same server rejecting the same request.
+func (a *agent) eachServer(ctx context.Context, fn func(ctx context.Context, base string) error) error {
+	var last error
+	for base := range a.resolve(ctx) {
+		reqCtx, cancel := context.WithTimeout(ctx, stateTimeout)
+		err := fn(reqCtx, base)
+		cancel()
+		if err == nil {
+			a.saveServer(base)
+			return nil
+		}
+		if client.IsClientError(err) {
+			return err
+		}
+		slog.Debug("candidate failed", "base", base, "error", err)
+		last = err
+		if ctx.Err() != nil {
+			break
+		}
+	}
+	if last == nil {
+		last = errors.New("no server candidate answered")
+	}
+	return last
 }
 
 var errGuardsDown = errors.New("guards down")
@@ -258,15 +300,7 @@ func Run(ctx context.Context, cfg Config) error {
 		return fmt.Errorf("agent state %s: %w", cfg.AgentStatePath, err)
 	}
 
-	a := &agent{cfg: cfg, hids: make(map[string]hidpp.Declaration, len(cfg.HIDs))}
-	for _, d := range cfg.HIDs {
-		a.hids[d.Name] = d
-	}
-	a.claims = make(chan string)
-	a.decisions = make(chan model.Decision, 4)
-	a.results = make(chan model.Observation, 1)
-
-	return a.run(ctx, m)
+	return newAgent(cfg).run(ctx, m)
 }
 
 // run starts the worker and the claimer, then loops over guards-up generations
@@ -315,7 +349,7 @@ func (a *agent) waitGuardsUp(ctx context.Context) bool {
 		select {
 		case <-ctx.Done():
 			return false
-		case <-time.After(a.cfg.guardPollOrDefault()):
+		case <-time.After(a.cfg.GuardPoll):
 		}
 		ok, reason = a.cfg.Guard.OK(ctx)
 	}
@@ -325,30 +359,36 @@ func (a *agent) waitGuardsUp(ctx context.Context) bool {
 
 // generation runs one guards-up generation. Its five goroutines share a
 // context cancelled on first error. The only non-nil errors a generation
-// goroutine may return are errGuardsDown and ctx.Err(); transient failures
+// goroutine may return are errGuardsDown and context.Cause(ctx); transient failures
 // (HTTP, HID) are retried in place.
-func (a *agent) generation(ctx context.Context, m *model.Decider) error {
+func (a *agent) generation(runCtx context.Context, m *model.Decider) error {
 	attachCh := make(chan bool, 1)
 	stateCh := make(chan *state.ServerState, 1)
 	arrivalCh := make(chan *state.ServerState, 1)
 
-	g, ctx := errgroup.WithContext(ctx)
+	// Decisions already emitted by Decide are dispatched under runCtx (the
+	// worker's lifetime) rather than the generation ctx so a concurrent
+	// errGuardsDown can never drop a decision and strand m's in-flight job
+	// across generations.
+	dispatch := func(d model.Decision) error { return a.dispatch(runCtx, d) }
+
+	g, ctx := errgroup.WithContext(runCtx)
 	g.Go(func() error { return a.detectorLoop(ctx, attachCh) })
 	g.Go(func() error { return a.watch(ctx, stateCh) })
 	g.Go(func() error { return a.guardWatch(ctx) })
 	g.Go(func() error { return a.arrivalWatch(ctx, arrivalCh) })
-	g.Go(func() error { return a.loop(ctx, m, attachCh, stateCh, arrivalCh) })
+	g.Go(func() error { return a.loop(ctx, m, attachCh, stateCh, arrivalCh, dispatch) })
 	return g.Wait()
 }
 
 // guardWatch polls the Guard and returns errGuardsDown on the down edge.
 func (a *agent) guardWatch(ctx context.Context) error {
-	ticker := time.NewTicker(a.cfg.guardPollOrDefault())
+	ticker := time.NewTicker(a.cfg.GuardPoll)
 	defer ticker.Stop()
 	for {
 		select {
 		case <-ctx.Done():
-			return ctx.Err()
+			return context.Cause(ctx)
 		case <-ticker.C:
 			ok, reason := a.cfg.Guard.OK(ctx)
 			if !ok {
@@ -360,19 +400,24 @@ func (a *agent) guardWatch(ctx context.Context) error {
 }
 
 // detectorLoop runs the detector with backoff until ctx is cancelled. It only
-// ever returns nil or ctx.Err(): failures are retried, cancellation is the
-// only exit.
+// exits when ctx is cancelled: transient failures (including internal timeouts)
+// and unexpected early exits are retried, resetting backoff after a healthy run.
 func (a *agent) detectorLoop(ctx context.Context, attachCh chan<- bool) error {
 	b := a.newBackoff()
 	for {
+		start := time.Now()
 		err := a.cfg.Detector.Run(ctx, attachCh)
+		if ctx.Err() != nil {
+			return context.Cause(ctx)
+		}
+		if time.Since(start) >= detectorHealthyAfter {
+			b.reset()
+		}
 		if err == nil {
-			return nil
+			slog.Warn("detector exited unexpectedly, restarting")
+		} else {
+			slog.Error("detector failed", "error", err)
 		}
-		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-			return nil
-		}
-		slog.Error("detector failed", "error", err)
 		if err := b.wait(ctx); err != nil {
 			return err
 		}
@@ -387,14 +432,19 @@ func attachObs(attached bool) model.Observation {
 }
 
 // loop is the only goroutine that touches m. It reads the clock at processing
-// time, dispatches the Decisions Decide returns, and rearms its timer for the
-// decider's next deadline.
-func (a *agent) loop(ctx context.Context, m *model.Decider, attachCh <-chan bool, stateCh <-chan *state.ServerState, arrivalCh chan *state.ServerState) error {
+// time, dispatches the Decisions Decide returns via dispatch, and rearms its
+// timer for the decider's next deadline.
+func (a *agent) loop(ctx context.Context, m *model.Decider, attachCh <-chan bool, stateCh <-chan *state.ServerState, arrivalCh chan *state.ServerState, dispatch func(model.Decision) error) error {
 	timer := stoppedTimer()
+	defer timer.Stop()
+	// Clear any server state carried over from a previous guards-up generation
+	// before processing the initial trigger snapshot so stale ownership cannot
+	// skip a claim hold or be reconciled before watch reconnects.
+	m.Disconnected()
 	decide := func(o model.Observation) error {
 		ds, wake := m.Decide(time.Now(), o) // loop is the sole clock
 		for _, d := range ds {
-			if err := a.dispatch(ctx, d); err != nil {
+			if err := dispatch(d); err != nil {
 				return err
 			}
 		}
@@ -411,7 +461,7 @@ func (a *agent) loop(ctx context.Context, m *model.Decider, attachCh <-chan bool
 	// the decider catch up on deadlines that elapsed while dormant.
 	select {
 	case <-ctx.Done():
-		return ctx.Err()
+		return context.Cause(ctx)
 	case attached := <-attachCh:
 		if err := decide(attachObs(attached)); err != nil {
 			return err
@@ -421,10 +471,14 @@ func (a *agent) loop(ctx context.Context, m *model.Decider, attachCh <-chan bool
 		var o model.Observation
 		select {
 		case <-ctx.Done():
-			return ctx.Err()
+			return context.Cause(ctx)
 		case attached := <-attachCh:
 			o = attachObs(attached)
 		case s := <-stateCh:
+			if s == nil {
+				m.Disconnected()
+				continue
+			}
 			offerLatest(arrivalCh, s)
 			o = model.Observation{State: s}
 		case r := <-a.results:
@@ -463,7 +517,7 @@ func (a *agent) dispatch(ctx context.Context, d model.Decision) error {
 	case a.decisions <- d:
 		return nil
 	case <-ctx.Done():
-		return ctx.Err()
+		return context.Cause(ctx)
 	}
 }
 
@@ -498,7 +552,7 @@ func (a *agent) claimLoop(ctx context.Context) error {
 	for {
 		select {
 		case <-ctx.Done():
-			return ctx.Err()
+			return context.Cause(ctx)
 		case id := <-a.claims:
 			a.claim(ctx, id)
 		}
@@ -507,39 +561,39 @@ func (a *agent) claimLoop(ctx context.Context) error {
 
 // claim POSTs /claim/<id> with force=false and retake=false, retrying up
 // to four times with full-jitter exponential backoff capped at 30 s. Each
-// attempt iterates server candidates under one 5 s context and stops at the
-// first candidate that answers. Errors are logged; a claim that changes server
-// state caches the answering server address.
+// attempt iterates server candidates under resolveTimeout, giving each
+// candidate its own stateTimeout so one unreachable cached address falls
+// through to mDNS and remaining candidates. Any 4xx refusal stops candidate
+// iteration immediately (ErrNoLiveAgent still retries on backoff while /wait
+// registers; other 4xx refusals abort retries).
 func (a *agent) claim(ctx context.Context, id string) {
 	b := a.newBackoff()
-	for attempt := 0; attempt < 4; attempt++ {
-		if attempt > 0 {
+	for attempt := 1; attempt <= 4; attempt++ {
+		if attempt > 1 {
 			if err := b.wait(ctx); err != nil {
 				return
 			}
 		}
-
-		cctx, cancel := context.WithTimeout(ctx, stateTimeout)
-		claimed := false
-		for base := range a.cfg.Resolver.Resolve(cctx, a.cfg.ExplicitServer, a.cfg.KeyFP) {
-			changed, err := a.cfg.Client.Claim(cctx, base, id, false, false)
-			if err != nil {
-				slog.Debug("claim: candidate failed", "base", base, "attempt", attempt+1, "error", err)
-				continue
-			}
-			if changed {
-				a.cfg.Resolver.Save(base)
-			}
-			slog.Info("claim: success", "id", id, "changed", changed)
-			claimed = true
-			break
-		}
-		cancel()
-		if claimed {
+		err := a.claimAttempt(ctx, id)
+		if err == nil || ctx.Err() != nil {
 			return
 		}
-		if ctx.Err() == nil {
-			slog.Error("claim: no candidate answered", "attempt", attempt+1)
+		if client.IsClientError(err) && !errors.Is(err, client.ErrNoLiveAgent) {
+			slog.Error("claim: rejected by coordinator", "attempt", attempt, "error", err)
+			return
 		}
+		slog.Error("claim: attempt failed", "attempt", attempt, "error", err)
 	}
+}
+
+func (a *agent) claimAttempt(ctx context.Context, id string) error {
+	ctx, cancel := context.WithTimeout(ctx, resolveTimeout)
+	defer cancel()
+	return a.eachServer(ctx, func(ctx context.Context, base string) error {
+		changed, err := a.cfg.Client.Claim(ctx, base, id, false, false)
+		if err == nil {
+			slog.Info("claim: success", "id", id, "changed", changed)
+		}
+		return err
+	})
 }

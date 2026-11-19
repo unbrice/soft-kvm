@@ -132,7 +132,9 @@ type StoredAssignment struct {
 }
 
 // AgentState is the agent's persisted record (agent.json): the ownership whose
-// commands last ran, and the seq of each assignment last handled.
+// commands last ran, and the seq of each assignment last handled. A fresh host
+// adopts current assignments without switching (running -A only if its own
+// startup claim won ownership).
 type AgentState struct {
 	HandledOwner      string `json:"handled_owner"`
 	HandledActivation int64  `json:"handled_activation"`
