@@ -8,11 +8,13 @@ package client
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"strings"
@@ -30,6 +32,10 @@ const (
 	// the server's long-poll timeout (50 s) so the server returns 204 cleanly
 	// before the client aborts the connection.
 	WaitClientTimeout = 60 * time.Second
+
+	// maxResponseBody bounds coordinator response bodies so a misbehaving
+	// server cannot exhaust client memory.
+	maxResponseBody = 1 << 20
 )
 
 var (
@@ -44,30 +50,89 @@ var (
 	ErrNotOwner = errors.New("not the owner under this activation")
 )
 
+// StatusError is returned for non-2xx coordinator responses; Err wraps known
+// sentinels (ErrNoLiveAgent, ErrNotOwner) so errors.Is matches alongside
+// errors.As for *StatusError.
+type StatusError struct {
+	Method  string
+	Path    string
+	Code    int
+	Message string
+	Err     error
+}
+
+func (e *StatusError) Error() string {
+	if e.Err != nil {
+		return e.Err.Error()
+	}
+	msg := cmp.Or(e.Message, http.StatusText(e.Code))
+	if e.Method == "" || e.Path == "" {
+		return fmt.Sprintf("HTTP %d %s", e.Code, msg)
+	}
+	return fmt.Sprintf("%s %s: %d %s", e.Method, e.Path, e.Code, msg)
+}
+
+func (e *StatusError) Unwrap() error { return e.Err }
+
+// IsClientError reports whether err wraps a 4xx coordinator StatusError.
+func IsClientError(err error) bool {
+	var se *StatusError
+	return errors.As(err, &se) && se != nil &&
+		se.Code >= http.StatusBadRequest && se.Code < http.StatusInternalServerError
+}
+
 // Client speaks the coordinator HTTP API.
 type Client struct {
 	client *http.Client
 }
 
-// NewClient returns a client that authenticates via mutual TLS using the
-// client certificate and CA trust root deterministically derived from token.
-func NewClient(token string) (*Client, error) {
+// NewTransport returns an *http.Transport configured with the mutual-TLS
+// identity derived from token, Proxy disabled so LAN mTLS never routes through
+// HTTP(S)_PROXY, and HTTP/2 disabled so /wait never shares a connection with
+// short RPCs and half-open sockets tear down immediately on timeout.
+func NewTransport(token string) (*http.Transport, error) {
 	tlsCfg, err := identity.ClientTLSConfig(token)
 	if err != nil {
 		return nil, fmt.Errorf("derive TLS identity: %w", err)
 	}
-	return &Client{
-		client: &http.Client{Transport: &http.Transport{TLSClientConfig: tlsCfg}},
+	return &http.Transport{
+		DialContext: (&net.Dialer{
+			Timeout:   30 * time.Second,
+			KeepAlive: 30 * time.Second,
+		}).DialContext,
+		MaxIdleConns:          100,
+		IdleConnTimeout:       90 * time.Second,
+		TLSHandshakeTimeout:   10 * time.Second,
+		ExpectContinueTimeout: 1 * time.Second,
+		// Proxy stays nil (LAN mTLS must not use HTTP(S)_PROXY) and
+		// ForceAttemptHTTP2 stays false (keep /wait off shared HTTP/2 streams).
+		TLSClientConfig: tlsCfg,
 	}, nil
+}
+
+// NewWithTransport returns a Client using rt for its HTTP requests.
+func NewWithTransport(rt http.RoundTripper) *Client {
+	return &Client{client: &http.Client{Transport: rt}}
+}
+
+// NewClient returns a client that authenticates via mutual TLS using the
+// client certificate and CA trust root deterministically derived from token.
+func NewClient(token string) (*Client, error) {
+	tr, err := NewTransport(token)
+	if err != nil {
+		return nil, err
+	}
+	return NewWithTransport(tr), nil
 }
 
 // Claim POSTs /claim/<id> (?force=true when force, ?retake=true when retake)
 // and returns whether the server's owner or activation changed. A 400 whose
-// body reports no live agent becomes ErrNoLiveAgent (manual activation needs
-// --force to override). Any other non-200 status returns an error that
-// includes the response body.
+// body reports no live agent wraps ErrNoLiveAgent inside a *StatusError (manual
+// activation needs --force to override). Any other non-200 status returns a
+// *StatusError carrying the response body.
 func (c *Client) Claim(ctx context.Context, base, id string, force, retake bool) (bool, error) {
-	u := "https://" + base + "/claim/" + id
+	path := "/claim/" + url.PathEscape(id)
+	u := "https://" + base + path
 	var q []string
 	if force {
 		q = append(q, "force=true")
@@ -83,10 +148,10 @@ func (c *Client) Claim(ctx context.Context, base, id string, force, retake bool)
 		return false, err
 	}
 	if status == http.StatusBadRequest && strings.Contains(string(body), "no live agent for") {
-		return false, ErrNoLiveAgent
+		return false, httpError(http.MethodPost, path, status, body, ErrNoLiveAgent)
 	}
 	if status != http.StatusOK {
-		return false, httpError(http.MethodPost, "/claim/"+id, status, body)
+		return false, httpError(http.MethodPost, path, status, body, nil)
 	}
 
 	var r struct {
@@ -99,12 +164,13 @@ func (c *Client) Claim(ctx context.Context, base, id string, force, retake bool)
 }
 
 // Take POSTs /take/<id>: the owner, under activation, asks that the named
-// screens and devices come to it. It returns ErrNotOwner on a 409 Conflict.
+// screens and devices come to it. A 409 Conflict wraps ErrNotOwner inside a
+// *StatusError.
 func (c *Client) Take(ctx context.Context, base, id string, activation int64, takes []state.Take) error {
 	if takes == nil {
 		takes = []state.Take{}
 	}
-	return c.postJSON(ctx, "/take/"+id, base, struct {
+	return c.postJSON(ctx, base, "/take/"+url.PathEscape(id), struct {
 		Activation int64        `json:"activation"`
 		Takes      []state.Take `json:"takes"`
 	}{activation, takes})
@@ -117,14 +183,15 @@ func (c *Client) Arrived(ctx context.Context, base, id string, arrivals ...state
 	if arrivals == nil {
 		arrivals = []state.Arrival{}
 	}
-	return c.postJSON(ctx, "/arrived/"+id, base, struct {
+	return c.postJSON(ctx, base, "/arrived/"+url.PathEscape(id), struct {
 		Arrivals []state.Arrival `json:"arrivals"`
 	}{arrivals})
 }
 
-// postJSON POSTs v as JSON to path and maps the status: 409 becomes
-// ErrNotOwner, and any other non-200 returns an error carrying the body.
-func (c *Client) postJSON(ctx context.Context, path, base string, v any) error {
+// postJSON POSTs v as JSON to path on base and maps the status: 409 wraps
+// ErrNotOwner in a *StatusError, and any other non-200 returns a *StatusError
+// carrying the response body.
+func (c *Client) postJSON(ctx context.Context, base, path string, v any) error {
 	payload, err := json.Marshal(v)
 	if err != nil {
 		return err
@@ -137,9 +204,9 @@ func (c *Client) postJSON(ctx context.Context, path, base string, v any) error {
 	case http.StatusOK:
 		return nil
 	case http.StatusConflict:
-		return ErrNotOwner
+		return httpError(http.MethodPost, path, status, body, ErrNotOwner)
 	}
-	return httpError(http.MethodPost, path, status, body)
+	return httpError(http.MethodPost, path, status, body, nil)
 }
 
 // State GETs /state and returns the current server state.
@@ -150,7 +217,7 @@ func (c *Client) State(ctx context.Context, base string) (*state.ServerState, er
 		return nil, err
 	}
 	if status != http.StatusOK {
-		return nil, httpError(http.MethodGet, "/state", status, body)
+		return nil, httpError(http.MethodGet, "/state", status, body, nil)
 	}
 
 	var st state.ServerState
@@ -172,14 +239,14 @@ func (c *Client) Wait(ctx context.Context, base string, epoch int64, id string) 
 		return false, nil
 	}
 	if status != http.StatusOK {
-		return false, httpError(http.MethodGet, "/wait", status, body)
+		return false, httpError(http.MethodGet, "/wait", status, body, nil)
 	}
 	return true, nil
 }
 
 // request performs one HTTP call with a per-call timeout; a non-nil payload is
-// sent as JSON. TLS handshake failures are wrapped with a hint that
-// SOFTKVM_TOKEN may differ.
+// sent as JSON, returning a bounded response body. TLS handshake failures are
+// wrapped with a hint that SOFTKVM_TOKEN may differ.
 func (c *Client) request(ctx context.Context, method, rawURL string, payload []byte, timeout time.Duration) (int, []byte, error) {
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
@@ -205,18 +272,18 @@ func (c *Client) request(ctx context.Context, method, rawURL string, payload []b
 	}
 	defer func() { _ = resp.Body.Close() }()
 
-	body, err := io.ReadAll(resp.Body)
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBody+1))
 	if err != nil {
 		return 0, nil, err
+	}
+	if len(body) > maxResponseBody {
+		return 0, nil, fmt.Errorf("response body exceeds %d bytes", maxResponseBody)
 	}
 	return resp.StatusCode, body, nil
 }
 
-// httpError builds a non-2xx error that includes the response body.
-func httpError(method, path string, status int, body []byte) error {
-	msg := strings.TrimSpace(string(body))
-	if msg == "" {
-		msg = http.StatusText(status)
-	}
-	return fmt.Errorf("%s %s: %d %s", method, path, status, msg)
+// httpError builds a non-2xx *StatusError carrying the response body and any
+// matching sentinel error.
+func httpError(method, path string, status int, body []byte, sentinel error) error {
+	return &StatusError{Method: method, Path: path, Code: status, Message: strings.TrimSpace(string(body)), Err: sentinel}
 }

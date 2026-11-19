@@ -2,12 +2,15 @@
 //
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+// client_test.go: mTLS client tests against the real coordinator handler.
+
 package client_test
 
 import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -24,24 +27,25 @@ import (
 
 const clientTestToken = "client-test-token"
 
-func startTLSHandler(t *testing.T, h http.Handler, token string) *httptest.Server {
+func startTLSHandler(t *testing.T, h http.Handler) (*client.Client, string) {
 	t.Helper()
-	tlsCfg, err := identity.ServerTLSConfig(token)
+	tlsCfg, err := identity.ServerTLSConfig(clientTestToken)
 	if err != nil {
 		t.Fatalf("ServerTLSConfig: %v", err)
 	}
 	srv := httptest.NewUnstartedServer(h)
 	srv.TLS = tlsCfg
 	srv.StartTLS()
-	return srv
+	t.Cleanup(srv.Close)
+	return newTestClient(t, clientTestToken), srv.Listener.Addr().String()
 }
 
-func newClientTestServer(t *testing.T) (*server.Server, *httptest.Server) {
+func newClientTestServer(t *testing.T) (*server.Server, *client.Client, string) {
 	t.Helper()
-	statePath := filepath.Join(t.TempDir(), "state.json")
-	s := server.NewServer(statePath, clientTestToken)
+	s := server.NewServer(filepath.Join(t.TempDir(), "state.json"), clientTestToken)
 	s.SetWaitTimeout(300 * time.Millisecond)
-	return s, startTLSHandler(t, s.Handler(), clientTestToken)
+	c, base := startTLSHandler(t, s.Handler())
+	return s, c, base
 }
 
 func newTestClient(t *testing.T, token string) *client.Client {
@@ -53,21 +57,10 @@ func newTestClient(t *testing.T, token string) *client.Client {
 	return c
 }
 
-func baseFromURL(t *testing.T, raw string) string {
-	t.Helper()
-	u, err := url.Parse(raw)
-	if err != nil {
-		t.Fatalf("parse url: %v", err)
-	}
-	return u.Host
-}
-
 func TestClientClaimForce(t *testing.T) {
-	_, srv := newClientTestServer(t)
-	defer srv.Close()
+	_, c, base := newClientTestServer(t)
 
-	c := newTestClient(t, clientTestToken)
-	changed, err := c.Claim(context.Background(), baseFromURL(t, srv.URL), "mac", true, false)
+	changed, err := c.Claim(t.Context(), base, "mac", true, false)
 	if err != nil {
 		t.Fatalf("claim force: %v", err)
 	}
@@ -75,7 +68,7 @@ func TestClientClaimForce(t *testing.T) {
 		t.Fatal("expected changed=true")
 	}
 
-	st, err := c.State(context.Background(), baseFromURL(t, srv.URL))
+	st, err := c.State(t.Context(), base)
 	if err != nil {
 		t.Fatalf("state: %v", err)
 	}
@@ -84,49 +77,51 @@ func TestClientClaimForce(t *testing.T) {
 	}
 }
 
-func TestClientClaimNoLiveAgent(t *testing.T) {
-	_, srv := newClientTestServer(t)
-	defer srv.Close()
+func assertStatus(t *testing.T, err error, wantCode int) {
+	t.Helper()
+	var se *client.StatusError
+	if !errors.As(err, &se) || se.Code != wantCode {
+		t.Fatalf("got err=%v (StatusError=%+v), want HTTP %d", err, se, wantCode)
+	}
+	wantClientErr := wantCode >= http.StatusBadRequest && wantCode < http.StatusInternalServerError
+	if client.IsClientError(err) != wantClientErr {
+		t.Fatalf("IsClientError(%v) = %v, want %v", err, !wantClientErr, wantClientErr)
+	}
+}
 
-	c := newTestClient(t, clientTestToken)
-	_, err := c.Claim(context.Background(), baseFromURL(t, srv.URL), "mac", false, false)
+func TestClientClaimNoLiveAgent(t *testing.T) {
+	_, c, base := newClientTestServer(t)
+
+	_, err := c.Claim(t.Context(), base, "mac", false, false)
+	assertStatus(t, err, http.StatusBadRequest)
 	if !errors.Is(err, client.ErrNoLiveAgent) {
 		t.Fatalf("expected ErrNoLiveAgent, got %v", err)
 	}
 }
 
 func TestClientWaitWakesOnClaim(t *testing.T) {
-	s, srv := newClientTestServer(t)
-	defer srv.Close()
+	s, c, base := newClientTestServer(t)
 
-	base := baseFromURL(t, srv.URL)
-	c := newTestClient(t, clientTestToken)
-
-	wokeCh := make(chan bool, 1)
-	errCh := make(chan error, 1)
+	type waitResult struct {
+		woke bool
+		err  error
+	}
+	ctx := t.Context()
+	waitCh := make(chan waitResult, 1)
 	go func() {
-		woke, err := c.Wait(context.Background(), base, 0, "mac")
-		if err != nil {
-			errCh <- err
-			return
-		}
-		wokeCh <- woke
+		woke, err := c.Wait(ctx, base, 0, "mac")
+		waitCh <- waitResult{woke, err}
 	}()
 
-	// Wait for the server's wait handler to register mac as live.
 	deadline := time.Now().Add(time.Second)
-	for {
-		st := s.CurrentState()
-		if st.Live["mac"] {
-			break
-		}
+	for s.WaiterCount("mac") == 0 {
 		if time.Now().After(deadline) {
 			t.Fatal("mac never registered as live")
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
 
-	changed, err := c.Claim(context.Background(), base, "mac", false, false)
+	changed, err := c.Claim(t.Context(), base, "mac", false, false)
 	if err != nil {
 		t.Fatalf("claim: %v", err)
 	}
@@ -135,10 +130,11 @@ func TestClientWaitWakesOnClaim(t *testing.T) {
 	}
 
 	select {
-	case err := <-errCh:
-		t.Fatalf("wait returned error: %v", err)
-	case woke := <-wokeCh:
-		if !woke {
+	case r := <-waitCh:
+		if r.err != nil {
+			t.Fatalf("wait returned error: %v", r.err)
+		}
+		if !r.woke {
 			t.Fatal("expected woke=true")
 		}
 	case <-time.After(2 * time.Second):
@@ -147,11 +143,9 @@ func TestClientWaitWakesOnClaim(t *testing.T) {
 }
 
 func TestClientWaitTimeout(t *testing.T) {
-	_, srv := newClientTestServer(t)
-	defer srv.Close()
+	_, c, base := newClientTestServer(t)
 
-	c := newTestClient(t, clientTestToken)
-	woke, err := c.Wait(context.Background(), baseFromURL(t, srv.URL), 0, "mac")
+	woke, err := c.Wait(t.Context(), base, 0, "mac")
 	if err != nil {
 		t.Fatalf("wait: %v", err)
 	}
@@ -161,11 +155,9 @@ func TestClientWaitTimeout(t *testing.T) {
 }
 
 func TestClientState(t *testing.T) {
-	_, srv := newClientTestServer(t)
-	defer srv.Close()
+	_, c, base := newClientTestServer(t)
 
-	c := newTestClient(t, clientTestToken)
-	st, err := c.State(context.Background(), baseFromURL(t, srv.URL))
+	st, err := c.State(t.Context(), base)
 	if err != nil {
 		t.Fatalf("state: %v", err)
 	}
@@ -178,83 +170,83 @@ func TestClientState(t *testing.T) {
 }
 
 func TestClientWrongSecret(t *testing.T) {
-	_, srv := newClientTestServer(t)
-	defer srv.Close()
-
-	base := baseFromURL(t, srv.URL)
+	_, _, base := newClientTestServer(t)
 	// A client holding a different secret derives a different trust root and
 	// client certificate, so mutual TLS fails at the handshake.
 	c := newTestClient(t, "wrong-token")
+	ctx := t.Context()
 
-	if _, err := c.Claim(context.Background(), base, "mac", true, false); err == nil {
-		t.Fatal("claim: expected TLS failure")
-	} else if !strings.Contains(err.Error(), "certificate") {
-		t.Fatalf("claim: expected certificate error, got %v", err)
-	}
-	if _, err := c.State(context.Background(), base); err == nil {
-		t.Fatal("state: expected TLS failure")
-	} else if !strings.Contains(err.Error(), "certificate") {
-		t.Fatalf("state: expected certificate error, got %v", err)
-	}
-	if _, err := c.Wait(context.Background(), base, 0, "mac"); err == nil {
-		t.Fatal("wait: expected TLS failure")
-	} else if !strings.Contains(err.Error(), "certificate") {
-		t.Fatalf("wait: expected certificate error, got %v", err)
+	for _, tc := range []struct {
+		name string
+		call func() error
+	}{
+		{"claim", func() error { _, err := c.Claim(ctx, base, "mac", true, false); return err }},
+		{"state", func() error { _, err := c.State(ctx, base); return err }},
+		{"wait", func() error { _, err := c.Wait(ctx, base, 0, "mac"); return err }},
+	} {
+		err := tc.call()
+		if err == nil || !strings.Contains(err.Error(), "certificate") {
+			t.Fatalf("%s: expected certificate error, got %v", tc.name, err)
+		}
 	}
 }
 
 func TestClientConnectionRefused(t *testing.T) {
 	c := newTestClient(t, clientTestToken)
-	if _, err := c.State(context.Background(), "127.0.0.1:1"); err == nil {
-		t.Fatal("expected error for connection refused")
+	if _, err := c.State(t.Context(), "127.0.0.1:1"); err == nil || client.IsClientError(err) {
+		t.Fatalf("expected non-client transport error, got %v", err)
 	}
 }
 
 func TestClientMalformedResponse(t *testing.T) {
-	malformed := startTLSHandler(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte("not json"))
-	}), clientTestToken)
-	defer malformed.Close()
-
-	c := newTestClient(t, clientTestToken)
-	_, err := c.State(context.Background(), baseFromURL(t, malformed.URL))
-	if err == nil {
-		t.Fatal("expected error for malformed JSON")
-	}
-	if !strings.Contains(err.Error(), "decode state response") {
-		t.Fatalf("error should mention decode failure: %v", err)
+	for _, tc := range []struct {
+		name, body, wantErr string
+	}{
+		{"malformed JSON", "not json", "decode state response"},
+		{"oversized body", strings.Repeat("a", (1<<20)+64), "exceeds"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, base := startTLSHandler(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = fmt.Fprint(w, tc.body)
+			}))
+			if _, err := c.State(t.Context(), base); err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("got %v, want error containing %q", err, tc.wantErr)
+			}
+		})
 	}
 }
 
 func TestClientNonJSONErrorBody(t *testing.T) {
-	srv := startTLSHandler(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusBadRequest)
+	c, base := startTLSHandler(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/state" {
+			w.WriteHeader(http.StatusInternalServerError)
+		} else {
+			w.WriteHeader(http.StatusBadRequest)
+		}
 		_, _ = fmt.Fprint(w, "plain text error")
-	}), clientTestToken)
-	defer srv.Close()
+	}))
 
-	c := newTestClient(t, clientTestToken)
-	_, err := c.Claim(context.Background(), baseFromURL(t, srv.URL), "mac", false, false)
-	if err == nil {
-		t.Fatal("expected error")
-	}
+	_, err := c.Claim(t.Context(), base, "mac", false, false)
+	assertStatus(t, err, http.StatusBadRequest)
 	if !strings.Contains(err.Error(), "plain text error") {
-		t.Fatalf("error should contain body: %v", err)
+		t.Fatalf("400 error missing body: %v", err)
 	}
+
+	// 5xx is a StatusError, not a client error.
+	_, err = c.State(t.Context(), base)
+	assertStatus(t, err, http.StatusInternalServerError)
 }
 
 func TestClientTakeAndArrived(t *testing.T) {
-	_, srv := newClientTestServer(t)
-	defer srv.Close()
-	base := baseFromURL(t, srv.URL)
-	c := newTestClient(t, clientTestToken)
-	ctx := context.Background()
+	_, c, base := newClientTestServer(t)
+	ctx := t.Context()
 	takes := []state.Take{{Kind: state.KindHID, Name: "mouse", Channel: 2}}
 
-	// Nobody owns: a 409 becomes the sentinel.
-	if err := c.Take(ctx, base, "mac", 0, takes); !errors.Is(err, client.ErrNotOwner) {
+	// Nobody owns: a 409 wraps ErrNotOwner inside a 4xx StatusError.
+	err := c.Take(ctx, base, "mac", 0, takes)
+	assertStatus(t, err, http.StatusConflict)
+	if !errors.Is(err, client.ErrNotOwner) {
 		t.Fatalf("take by a non-owner: %v, want ErrNotOwner", err)
 	}
 	if _, err := c.Claim(ctx, base, "mac", true, false); err != nil {
@@ -263,10 +255,11 @@ func TestClientTakeAndArrived(t *testing.T) {
 	if err := c.Take(ctx, base, "mac", 1, takes); err != nil {
 		t.Fatalf("take: %v", err)
 	}
-	// A malformed take is a plain error, not the sentinel.
-	err := c.Take(ctx, base, "mac", 1, []state.Take{{Kind: "led", Name: "x"}})
-	if err == nil || errors.Is(err, client.ErrNotOwner) {
-		t.Fatalf("malformed take: %v, want a plain error", err)
+	// A malformed take is a 400 StatusError, not ErrNotOwner.
+	err = c.Take(ctx, base, "mac", 1, []state.Take{{Kind: "led", Name: "x"}})
+	assertStatus(t, err, http.StatusBadRequest)
+	if errors.Is(err, client.ErrNotOwner) {
+		t.Fatalf("malformed take wrapped ErrNotOwner: %v", err)
 	}
 
 	st, err := c.State(ctx, base)
@@ -277,7 +270,68 @@ func TestClientTakeAndArrived(t *testing.T) {
 	if err := c.Arrived(ctx, base, "mac", state.Arrival{Kind: h.Kind, Name: h.Name, Seq: h.Seq}); err != nil {
 		t.Fatalf("arrived: %v", err)
 	}
-	if st, _ = c.State(ctx, base); !st.Assignments[0].Arrived {
-		t.Fatalf("assignment not arrived: %+v", st.Assignments[0])
+	if st, err = c.State(ctx, base); err != nil || !st.Assignments[0].Arrived {
+		t.Fatalf("assignment not arrived: %+v, err=%v", st, err)
+	}
+}
+
+func TestClientPathEscaping(t *testing.T) {
+	type reqPath struct{ path, query string }
+	gotCh := make(chan reqPath, 1)
+	c, base := startTLSHandler(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotCh <- reqPath{r.URL.EscapedPath(), r.URL.RawQuery}
+		_, _ = fmt.Fprint(w, `{"changed":false}`)
+	}))
+
+	ctx := t.Context()
+	for _, tc := range []struct {
+		call func() error
+		want string
+	}{
+		{func() error { _, err := c.Claim(ctx, base, "bad/id?force=true", false, false); return err }, "/claim/" + url.PathEscape("bad/id?force=true")},
+		{func() error { return c.Take(ctx, base, "a/b?x=1", 1, nil) }, "/take/" + url.PathEscape("a/b?x=1")},
+		{func() error { return c.Arrived(ctx, base, "a/b#frag") }, "/arrived/" + url.PathEscape("a/b#frag")},
+	} {
+		if err := tc.call(); err != nil {
+			t.Fatalf("call failed: %v", err)
+		}
+		if got := <-gotCh; got.path != tc.want || got.query != "" {
+			t.Fatalf("got path=%q query=%q, want %q", got.path, got.query, tc.want)
+		}
+	}
+}
+
+func TestClientIgnoresEnvProxy(t *testing.T) {
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Errorf("request routed through proxy: %s %s", r.Method, r.URL)
+		w.WriteHeader(http.StatusBadGateway)
+	}))
+	defer proxy.Close()
+	t.Setenv("HTTPS_PROXY", proxy.URL)
+
+	_, _, base := newClientTestServer(t)
+	tr, err := client.NewTransport(clientTestToken)
+	if err != nil {
+		t.Fatalf("NewTransport: %v", err)
+	}
+	if tr.Proxy != nil {
+		t.Fatal("NewTransport left Proxy enabled")
+	}
+	if tr.ForceAttemptHTTP2 {
+		t.Fatal("NewTransport enabled ForceAttemptHTTP2")
+	}
+	t.Cleanup(tr.CloseIdleConnections)
+	// Dial a non-loopback host (http.ProxyFromEnvironment skips 127.0.0.1)
+	// redirected to the local mTLS test server, leaving all other addresses
+	// untouched so an inherited Proxy would actually reach the trap proxy.
+	tr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		if addr == "coordinator.example:14873" {
+			addr = base
+		}
+		return (&net.Dialer{}).DialContext(ctx, network, addr)
+	}
+	c := client.NewWithTransport(tr)
+	if _, err := c.State(t.Context(), "coordinator.example:14873"); err != nil {
+		t.Fatalf("State: %v", err)
 	}
 }
