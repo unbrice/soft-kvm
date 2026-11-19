@@ -2,12 +2,13 @@
 //
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-// detect_hid_test.go: unit tests for HID presence deduplication, --trigger
-// parsing, detector routing, and multi-source fan-in.
+// detect_hid_test.go: unit tests for HID presence, --trigger parsing, and fan-in.
 
 package detect
 
 import (
+	"context"
+	"iter"
 	"slices"
 	"testing"
 
@@ -37,8 +38,8 @@ func TestPresenceDeduplicatesInterfaces(t *testing.T) {
 	}
 }
 
-// The regression: a receiver that stays plugged in must not mask the attach
-// edges of the keyboard paired through it.
+// A receiver that stays plugged in must not mask the attach edges of a
+// keyboard paired through it.
 func TestPresenceAlwaysOnTargetDoesNotMaskOthers(t *testing.T) {
 	p := newPresence()
 	// The Bolt receiver's three interfaces, plugged in for months.
@@ -156,10 +157,10 @@ func TestNewDetectorRoutesAndGroups(t *testing.T) {
 func TestFanIn(t *testing.T) {
 	t.Run("waits for all sources before emitting initial snapshot", func(t *testing.T) {
 		f := newFanIn(2)
-		if emit, _ := f.update(sourceReport{source: 0, initial: true, present: false}); emit {
+		if emit, _ := f.update(sourceReport{source: 0, present: false}); emit {
 			t.Fatal("emitted before source 1 reported")
 		}
-		emit, attached := f.update(sourceReport{source: 1, initial: true, present: false})
+		emit, attached := f.update(sourceReport{source: 1, present: false})
 		if !emit || attached {
 			t.Fatalf("got (%v, %v), want (true, false)", emit, attached)
 		}
@@ -167,8 +168,8 @@ func TestFanIn(t *testing.T) {
 
 	t.Run("emits true at startup when any source is present, and false only when all are gone", func(t *testing.T) {
 		f := newFanIn(2)
-		f.update(sourceReport{source: 0, initial: true, edge: true, present: true})
-		emit, attached := f.update(sourceReport{source: 1, initial: true, edge: false, present: false})
+		f.update(sourceReport{source: 0, present: true})
+		emit, attached := f.update(sourceReport{source: 1, present: false})
 		if !emit || !attached {
 			t.Fatalf("initial = (%v, %v), want (true, true)", emit, attached)
 		}
@@ -187,4 +188,63 @@ func TestFanIn(t *testing.T) {
 			t.Fatalf("all absent = (%v, %v), want (true, false)", emit, attached)
 		}
 	})
+
+	t.Run("pre-ready attach and detach settle to current presence at ready", func(t *testing.T) {
+		f := newFanIn(2)
+		f.update(sourceReport{source: 0, present: true})
+		f.update(sourceReport{source: 0, present: false})
+		if emit, attached := f.update(sourceReport{source: 1, present: false}); !emit || attached {
+			t.Fatalf("attach then detach before ready: got (%v, %v), want (true, false)", emit, attached)
+		}
+
+		f = newFanIn(2)
+		f.update(sourceReport{source: 0, present: false})
+		f.update(sourceReport{source: 0, edge: true, present: true})
+		if emit, attached := f.update(sourceReport{source: 1, present: false}); !emit || !attached {
+			t.Fatalf("live attach before ready: got (%v, %v), want (true, true)", emit, attached)
+		}
+	})
+}
+
+func TestWatchReceiver(t *testing.T) {
+	reports := make(chan sourceReport, 16)
+	r := receiverTarget{vidpid: vidpid{0x046d, 0xc548}, slots: []uint8{1, 2}}
+	events := []hidpp.LinkEvent{
+		{Slot: 1, Established: true},  // re-established: emits edge (recovers missed disconnect)
+		{Slot: 3, Established: true},  // unwatched slot: ignored
+		{Slot: 2, Established: true},  // new slot online: edge
+		{Slot: 2, Established: true},  // re-established: emits edge
+		{Slot: 1, Established: false}, // slot 2 still linked
+		{Slot: 2, Established: false}, // all gone: detach
+		{Slot: 1, Established: true},  // reconnect: edge
+	}
+	err := watchReceiverWith(t.Context(), 0, r, reports, func(context.Context, uint16, uint16, []uint8) ([]uint8, iter.Seq2[hidpp.LinkEvent, error], func() error, error) {
+		seq := func(yield func(hidpp.LinkEvent, error) bool) {
+			for _, ev := range events {
+				if !yield(ev, nil) {
+					return
+				}
+			}
+		}
+		return []uint8{1}, seq, nil, nil
+	})
+	if err != nil {
+		t.Fatalf("watchReceiverWith: %v", err)
+	}
+	close(reports)
+	var got []sourceReport
+	for rep := range reports {
+		got = append(got, rep)
+	}
+	want := []sourceReport{
+		{source: 0, present: true},
+		{source: 0, edge: true, present: true},
+		{source: 0, edge: true, present: true},
+		{source: 0, edge: true, present: true},
+		{source: 0, present: false},
+		{source: 0, edge: true, present: true},
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("reports = %+v\nwant      %+v", got, want)
+	}
 }

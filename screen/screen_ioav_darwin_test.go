@@ -2,9 +2,7 @@
 //
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-// screen_ioav_darwin_test.go: verifies that CoreFoundation and IOKit
-// IOAVService bindings resolve via purego. Binding runs dlopen and dlsym only;
-// no display is opened and no I²C traffic is sent.
+// screen_ioav_darwin_test.go: purego symbol binding smoke test for CoreFoundation and IOKit.
 
 package screen
 

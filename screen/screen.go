@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-// screen.go: screen declarations, VCP tables, VCP:SRC=VAL wire form, and DDC/EDID helpers.
+// screen.go: screen declarations, VCP tables, wire form, and DDC/EDID helpers.
 
 package screen
 
@@ -14,6 +14,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 	"unicode"
 	"unicode/utf8"
 )
@@ -91,9 +92,6 @@ var lg = &Table{
 // a backend that writes raw VCP features must send, and both backends do.
 var tables = []*Table{standard, lg}
 
-// Tables lists the mapping tables, standard first.
-func Tables() []*Table { return tables }
-
 // TableNames lists the mapping tables' names, standard first.
 func TableNames() []string {
 	names := make([]string, len(tables))
@@ -131,9 +129,11 @@ func TableFor(mfg string) *Table {
 	return standard
 }
 
-func tableByName(name string) *Table {
+// TableByName returns the mapping table named name (case-insensitively), or
+// nil when no built-in table carries that name.
+func TableByName(name string) *Table {
 	for _, t := range tables {
-		if t.Name == strings.ToLower(name) {
+		if strings.EqualFold(t.Name, name) {
 			return t
 		}
 	}
@@ -265,7 +265,7 @@ func ParseDeclaration(args []string) (Declaration, error) {
 	}
 	t := standard
 	if len(args) == 3 {
-		if t = tableByName(args[2]); t == nil {
+		if t = TableByName(args[2]); t == nil {
 			return Declaration{}, fmt.Errorf("invalid table %q for screen %q: want one of %s",
 				args[2], name, strings.Join(TableNames(), ", "))
 		}
@@ -489,4 +489,16 @@ func pnpID(code uint16) string {
 		return ""
 	}
 	return string([]byte{'@' + byte(code>>10&31), '@' + byte(code>>5&31), '@' + byte(code&31)})
+}
+
+// sleep waits d unless ctx ends first.
+func sleep(ctx context.Context, d time.Duration) error {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return context.Cause(ctx)
+	case <-t.C:
+		return nil
+	}
 }

@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-// screen_linux.go: Linux DDC/CI screen backend via ddcutil, aimed by EDID name.
+// screen_linux.go: Linux DDC/CI screen backend over ddcutil and /sys/class/drm.
 
 package screen
 
@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"time"
@@ -78,7 +79,10 @@ func (w Write) Do(ctx context.Context, run Runner, name string) error {
 		return err
 	}
 	model := names[i]
-	before, shown := readInput(ctx, run, model, false)
+	before, shown, err := readInput(ctx, run, model, false)
+	if err != nil {
+		return err
+	}
 	target, hasTarget := w.reads()
 	if shown && hasTarget && before == target {
 		slog.Info("monitor already shows the input; not writing", "monitor", model, "input", fmt.Sprintf("%#02x", before))
@@ -113,12 +117,13 @@ var settle = 5 * time.Second
 // error if it still answers with the pre-write input or — when it was silent
 // beforehand — finishes transitioning onto an input other than target.
 func checkLeft(ctx context.Context, run Runner, model string, before uint8, shown bool, target uint8) error {
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-time.After(settle):
+	if err := sleep(ctx, settle); err != nil {
+		return err
 	}
-	v, ok := readInput(ctx, run, model, true)
+	v, ok, err := readInput(ctx, run, model, true)
+	if err != nil {
+		return err
+	}
 	if !ok {
 		return nil
 	}
@@ -130,20 +135,31 @@ func checkLeft(ctx context.Context, run Runner, model string, before uint8, show
 	return nil
 }
 
-// readInput reads the monitor's Input Source. ok is false when it does not
-// answer, as a monitor may not on an input it does not show. once makes
-// ddcutil try a single time, so that silence costs one exchange, not its
-// retries.
-func readInput(ctx context.Context, run Runner, model string, once bool) (uint8, bool) {
+// readInput reads the monitor's Input Source. ok is false with a nil error
+// when ddcutil ran and the monitor did not answer, as a monitor may fall
+// silent on an input it does not show. Context cancellation or timeout,
+// inability to execute ddcutil, and abnormal signal termination are returned
+// as errors rather than mistaken for monitor silence. once makes ddcutil try
+// a single time, so that silence costs one exchange, not its retries.
+func readInput(ctx context.Context, run Runner, model string, once bool) (uint8, bool, error) {
 	argv := []string{backend, "--terse"}
 	if once {
 		argv = append(argv, "--maxtries", "1,1,1")
 	}
 	out, err := run(ctx, append(argv, "getvcp", "60", "--model", model))
 	if err != nil {
-		return 0, false
+		// Only a normal non-zero exit from ddcutil means the monitor stopped
+		// answering DDC/CI; cancellation, timeouts, exec failures, and signal
+		// death are real errors.
+		var exitErr *exec.ExitError
+		if !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) &&
+			errors.As(err, &exitErr) && exitErr.ExitCode() > 0 {
+			return 0, false, nil
+		}
+		return 0, false, err
 	}
-	return parseInputSource(out)
+	v, ok := parseInputSource(out)
+	return v, ok, nil
 }
 
 // unreachableErr says why no monitor answers DDC although ddcutil exited 0

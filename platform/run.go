@@ -7,7 +7,6 @@
 package platform
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -20,9 +19,12 @@ import (
 
 const cancelWaitDelay = 2 * time.Second
 
-// CommandContext builds an *exec.Cmd that sends SIGTERM on cancel and waits
+// errEmptyArgv is returned when a caller passes an empty argv slice.
+var errEmptyArgv = errors.New("empty argv")
+
+// commandContext builds an *exec.Cmd that sends SIGTERM on cancel and waits
 // cancelWaitDelay before SIGKILL so tools like ddcutil are not cut mid-I²C.
-func CommandContext(ctx context.Context, argv []string) *exec.Cmd {
+func commandContext(ctx context.Context, argv []string) *exec.Cmd {
 	cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
 	cmd.Cancel = func() error {
 		err := cmd.Process.Signal(syscall.SIGTERM)
@@ -44,22 +46,23 @@ func Run(ctx context.Context, argv []string) error {
 }
 
 // Output is Run for callers that read what the child printed: it returns the
-// combined stdout and stderr alongside the same error.
+// combined stdout and stderr alongside the same error, wrapping context.Cause(ctx)
+// when cancellation ended the child (os/exec reports only *exec.ExitError on SIGTERM).
 func Output(ctx context.Context, argv []string) ([]byte, error) {
 	if len(argv) == 0 {
-		return nil, errors.New("empty argv")
+		return nil, errEmptyArgv
 	}
-	cmd := CommandContext(ctx, argv)
-	var out bytes.Buffer
-	cmd.Stdout = &out
-	cmd.Stderr = &out
-	if err := cmd.Run(); err != nil {
-		if tail := strings.TrimSpace(out.String()); tail != "" {
-			return out.Bytes(), fmt.Errorf("%s: %w: %s", argv[0], err, tail)
+	out, err := commandContext(ctx, argv).CombinedOutput()
+	if err != nil {
+		if cerr := context.Cause(ctx); cerr != nil && !errors.Is(err, cerr) {
+			err = fmt.Errorf("%w: %w", cerr, err)
 		}
-		return out.Bytes(), fmt.Errorf("%s: %w", argv[0], err)
+		if tail := strings.TrimSpace(string(out)); tail != "" {
+			return out, fmt.Errorf("%s: %w: %s", argv[0], err, tail)
+		}
+		return out, fmt.Errorf("%s: %w", argv[0], err)
 	}
-	return out.Bytes(), nil
+	return out, nil
 }
 
 // ShellArgv wraps --notify-cmd for `sh -c`: its per-OS defaults carry shell

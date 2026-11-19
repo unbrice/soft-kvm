@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-// defaults.go: binary naming and coordinator state path defaults shared across OSes.
+// defaults.go: shared binary naming and coordinator state path defaults.
 
 package platform
 

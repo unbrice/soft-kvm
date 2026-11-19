@@ -2,9 +2,7 @@
 //
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-// screen_test.go: the declaration and wire-form parsers, the tables, the
-// ddcutil output parsers, and the DDC/CI framing and EDID parsing the macOS
-// backend speaks through — everything that needs no monitor.
+// screen_test.go: unit tests for screen parsing, tables, DDC/CI framing, and EDID.
 
 package screen
 
@@ -40,7 +38,7 @@ func TestParseDeclaration(t *testing.T) {
 		{name: "four words", args: []string{"X", "dp1", "lg", "extra"}, wantErr: "NAME INPUT"},
 		{name: "empty name", args: []string{"", "dp1"}, wantErr: "invalid screen name"},
 		{name: "unprintable name", args: []string{"a\tb", "dp1"}, wantErr: "invalid screen name"},
-		{name: "long name", args: []string{strings.Repeat("n", 65), "dp1"}, wantErr: "invalid screen name"},
+		{name: "long name", args: []string{strings.Repeat("n", maxNameRunes+1), "dp1"}, wantErr: "invalid screen name"},
 		{name: "unknown input", args: []string{"X", "vga"}, wantErr: "invalid input"},
 		{name: "a port the table lacks", args: []string{"X", "dp2", "lg"}, wantErr: "dp1, hdmi1, hdmi2, usbc1"},
 		{name: "value out of range", args: []string{"X", "0x100"}, wantErr: "invalid input"},
@@ -223,17 +221,12 @@ Display 2
    Monitor:                 ACI:PA278QV:
 `
 	got, unreachable := parseDetect([]byte(out))
-	if dell := (Display{Mfg: "DEL", Model: "DELL U2720Q"}); len(unreachable) != 1 || unreachable[0] != dell {
-		t.Errorf("parseDetect unreachable = %+v, want %+v", unreachable, dell)
+	if wantUnreach := []Display{{Mfg: "DEL", Model: "DELL U2720Q"}}; !slices.Equal(unreachable, wantUnreach) {
+		t.Errorf("parseDetect unreachable = %+v, want %+v", unreachable, wantUnreach)
 	}
 	want := []Display{{Mfg: "GSM", Model: "LG ULTRAWIDE"}, {Mfg: "ACI", Model: "PA278QV"}}
-	if len(got) != len(want) {
-		t.Fatalf("parseDetect found %d displays, want %d: %+v", len(got), len(want), got)
-	}
-	for i := range want {
-		if got[i] != want[i] {
-			t.Errorf("display %d = %+v, want %+v", i, got[i], want[i])
-		}
+	if !slices.Equal(got, want) {
+		t.Errorf("parseDetect displays = %+v, want %+v", got, want)
 	}
 	if got, unreachable := parseDetect([]byte("No displays found.\n")); len(got)+len(unreachable) != 0 {
 		t.Errorf("parseDetect on no displays = %+v / %+v, want none", got, unreachable)
@@ -241,7 +234,7 @@ Display 2
 }
 
 func TestLGTable(t *testing.T) {
-	lg := tableByName("lg")
+	lg := TableByName("lg")
 	if lg == nil {
 		t.Fatal("no lg table")
 	}
@@ -317,14 +310,16 @@ func TestParseVCPReply(t *testing.T) {
 	}
 }
 
-// edidFor builds an EDID base block for a manufacturer code and a monitor
-// name, the name in descriptor 3 as on the LG, with a valid checksum.
+// edidFor builds an EDID base block for a manufacturer code and an optional
+// monitor name (placed in descriptor 3 when non-empty), with a valid checksum.
 func edidFor(code uint16, name string) []byte {
 	e := make([]byte, 128)
 	copy(e, "\x00\xff\xff\xff\xff\xff\xff\x00")
 	e[8], e[9] = byte(code>>8), byte(code)
-	copy(e[90:], []byte{0, 0, 0, 0xFC, 0})
-	copy(e[95:108], fmt.Sprintf("%-13s", name+"\n"))
+	if name != "" {
+		copy(e[90:], []byte{0, 0, 0, 0xFC, 0})
+		copy(e[95:108], fmt.Sprintf("%-13s", name+"\n"))
+	}
 	var sum byte
 	for _, b := range e[:127] {
 		sum += b
@@ -340,6 +335,7 @@ func TestParseEDID(t *testing.T) {
 	}{
 		{0x1E6D, "LG ULTRAWIDE", "GSM"}, // thirteen bytes with its newline
 		{0x10AC, "DELL U2720Q", "DEL"},  // padded with spaces
+		{0x1E6D, "", "GSM"},             // valid EDID without a 0xFC descriptor
 	} {
 		mfg, name, ok := parseEDID(edidFor(c.code, c.name))
 		if !ok || mfg != c.mfg || name != c.name {

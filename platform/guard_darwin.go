@@ -2,14 +2,12 @@
 //
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-// guard_darwin.go: macOS switching guard checking AC power and external
-// display presence.
+// guard_darwin.go: macOS AC-power and external-display switching guard.
 
 package platform
 
 import (
 	"context"
-	"fmt"
 	"strings"
 	"sync"
 	"time"
@@ -21,7 +19,9 @@ const (
 	acPowerTimeout = 5 * time.Second
 	// displayGrace keeps the display check satisfied after the shared monitor
 	// was last seen, protecting a docked Mac if monitor Deep Sleep drops the
-	// video link while showing another host's input.
+	// video link while showing another host's input. Measured on the wall clock
+	// (monotonic reading stripped) so time spent in system sleep counts toward
+	// the grace window.
 	displayGrace = 10 * time.Minute
 )
 
@@ -31,7 +31,11 @@ type Guard struct {
 	match    string
 	disabled bool
 	displays func() ([]string, error)
+	run      func(ctx context.Context, argv []string) ([]byte, error)
 	mu       sync.Mutex
+	// lastSeen records the wall-clock time (no monotonic reading) when the
+	// display was last observed. Cleared on battery power or when grace
+	// expires.
 	lastSeen time.Time
 }
 
@@ -45,7 +49,14 @@ func NewGuard(match string, disabled bool, displays func() ([]string, error)) *G
 		match:    strings.ToLower(match),
 		disabled: disabled,
 		displays: displays,
+		run:      Output,
 	}
+}
+
+func (g *Guard) clearLastSeen() {
+	g.mu.Lock()
+	g.lastSeen = time.Time{}
+	g.mu.Unlock()
 }
 
 // OK reports whether this host may participate in switching, along with a
@@ -56,7 +67,12 @@ func (g *Guard) OK(ctx context.Context) (ok bool, reason string) {
 		return true, "guards disabled"
 	}
 
-	if err := g.acPower(ctx); err != nil {
+	onAC, err := g.acPower(ctx)
+	if err != nil {
+		return false, "AC power check failed: " + err.Error()
+	}
+	if !onAC {
+		g.clearLastSeen()
 		return false, "no AC power"
 	}
 
@@ -64,34 +80,42 @@ func (g *Guard) OK(ctx context.Context) (ok bool, reason string) {
 	if err != nil {
 		return false, "no display: " + err.Error()
 	}
+	// Strip the monotonic reading (Round(0)) so durations span macOS system
+	// sleep, during which the monotonic clock pauses.
+	now := time.Now().Round(0)
 	if present {
 		g.mu.Lock()
-		g.lastSeen = time.Now()
+		g.lastSeen = now
 		g.mu.Unlock()
 		return true, ""
 	}
 
 	g.mu.Lock()
 	seen := g.lastSeen
+	elapsed := now.Sub(seen)
+	expired := seen.IsZero() || elapsed < 0 || elapsed > displayGrace
+	if expired {
+		g.lastSeen = time.Time{}
+	}
 	g.mu.Unlock()
 
-	if seen.IsZero() || time.Since(seen) > displayGrace {
+	if expired {
 		return false, "display not seen"
 	}
 	return true, ""
 }
 
-func (g *Guard) acPower(ctx context.Context) error {
-	ctx2, cancel := context.WithTimeout(ctx, acPowerTimeout)
+// acPower reports whether the host is currently drawing AC power. A non-nil
+// error means pmset failed, timed out, or was cancelled — distinct from a clean
+// battery reading (false, nil).
+func (g *Guard) acPower(ctx context.Context) (bool, error) {
+	ctx, cancel := context.WithTimeout(ctx, acPowerTimeout)
 	defer cancel()
-	out, err := CommandContext(ctx2, []string{"pmset", "-g", "ps"}).Output()
+	out, err := g.run(ctx, []string{"pmset", "-g", "ps"})
 	if err != nil {
-		return err
+		return false, err
 	}
-	if !strings.Contains(strings.ToLower(string(out)), "ac power") {
-		return fmt.Errorf("on battery")
-	}
-	return nil
+	return strings.Contains(strings.ToLower(string(out)), "ac power"), nil
 }
 
 // displayPresent reports whether any external display name from g.displays

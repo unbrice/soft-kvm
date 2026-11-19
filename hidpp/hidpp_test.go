@@ -2,12 +2,7 @@
 //
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-// hidpp_test.go: unit tests for hidpp.go. Parsing and framing are table-tested;
-// exchanges run against scripted fakes inside synctest bubbles, so
-// silent-device paths cost fake time, not real time. t.Run cannot be called
-// from inside a bubble, so the nesting is reversed: each timed subtest wraps
-// its body in synctest.Test. The real HID I/O path needs physical hardware and
-// is verified by manual hardware integration testing.
+// hidpp_test.go: unit tests for HID++ parsing, framing, and scripted protocol exchanges.
 
 package hidpp
 
@@ -16,11 +11,15 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"slices"
 	"strings"
 	"syscall"
 	"testing"
 	"testing/synctest"
+	"time"
+
+	"github.com/telesma-app/hid"
 )
 
 func TestParseDeclaration(t *testing.T) {
@@ -43,7 +42,7 @@ func TestParseDeclaration(t *testing.T) {
 		{name: "too many words", args: []string{"mouse", "046d:c548:2", "host=1", "x"}, wantErr: "NAME VID:PID"},
 		{name: "name with a space", args: []string{"my mouse", "046d:c548:2", "host=1"}, wantErr: "invalid device name"},
 		{name: "empty name", args: []string{"", "046d:c548:2", "host=1"}, wantErr: "invalid device name"},
-		{name: "long name", args: []string{strings.Repeat("n", 65), "046d:c548:2", "host=1"}, wantErr: "invalid device name"},
+		{name: "long name", args: []string{strings.Repeat("n", MaxNameLen+1), "046d:c548:2", "host=1"}, wantErr: "invalid device name"},
 		{name: "bad separator", args: []string{"m", "046db35b", "host=1"}, wantErr: "VID:PID"},
 		{name: "bad vid", args: []string{"m", "zzzz:b35b", "host=1"}, wantErr: "invalid VID"},
 		{name: "slot zero", args: []string{"m", "046d:c548:0", "host=1"}, wantErr: "pairing slot"},
@@ -243,9 +242,7 @@ func (q *reportQueue) push(report []byte) {
 	q.ch <- report
 }
 
-// Read and Close satisfy deviceConn; embedding reportQueue promotes them
-// unmodified into every fake conn below except fakeConn, which overrides
-// Read to also honor readErr.
+// Read and Close satisfy deviceConn.
 func (q *reportQueue) Read(ctx context.Context, p []byte) (int, error) {
 	select {
 	case r := <-q.ch: // nil channel: never ready, only ctx can fire
@@ -257,27 +254,32 @@ func (q *reportQueue) Read(ctx context.Context, p []byte) (int, error) {
 
 func (q *reportQueue) Close() error { return nil }
 
-// fakeConn is a scripted deviceConn: it records writes, and a write whose
-// report ID is wantID queues the scripted reply. writeErr and readErr fail
-// the corresponding operation; shortErr fails short writes only — a
-// descriptor without 0x10.
+// fakeConn is a scripted deviceConn: it records writes, and once answerFrom
+// writes have arrived (every write when 0), a write matching wantID (or any ID
+// when 0) queues reply. writeErr and readErr fail the corresponding operation;
+// shortErr fails short writes only — a descriptor without 0x10.
 type fakeConn struct {
 	reportQueue
-	writes   [][]byte
-	wantID   byte
-	reply    []byte
-	echoSw   bool
-	writeErr error
-	shortErr error
-	readErr  error
+	writes     [][]byte
+	wantID     byte
+	answerFrom int
+	reply      []byte
+	echoSw     bool
+	writeErr   error
+	shortErr   error
+	readErr    error
 }
 
-func (f *fakeConn) Write(_ context.Context, p []byte) (int, error) {
+func (f *fakeConn) Write(ctx context.Context, p []byte) (int, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
 	f.writes = append(f.writes, slices.Clone(p))
 	if f.shortErr != nil && p[0] == reportShort {
 		return 0, f.shortErr
 	}
-	if f.writeErr == nil && f.reply != nil && p[0] == f.wantID {
+	if f.writeErr == nil && f.reply != nil &&
+		(f.wantID == 0 || p[0] == f.wantID) && len(f.writes) >= f.answerFrom {
 		r := slices.Clone(f.reply)
 		if f.echoSw && len(r) > 3 && len(p) > 3 {
 			r[3] = p[3]
@@ -375,6 +377,9 @@ type emuConn struct {
 type emuDevice struct {
 	kind       Kind
 	changeHost bool
+	offline    bool
+	hostInfo   []byte // getHostInfo reply payload; nil stays silent
+	setHostErr byte   // non-zero: reply to setHost with this HID++ error code
 }
 
 func (e *emuConn) device(devIdx uint8) (emuDevice, bool) {
@@ -385,10 +390,16 @@ func (e *emuConn) device(devIdx uint8) (emuDevice, bool) {
 		return *e.direct, true
 	}
 	dev, ok := e.slots[devIdx]
-	return dev, ok
+	if !ok || dev.offline {
+		return emuDevice{}, false
+	}
+	return dev, true
 }
 
-func (e *emuConn) Write(_ context.Context, p []byte) (int, error) {
+func (e *emuConn) Write(ctx context.Context, p []byte) (int, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
 	e.writes = append(e.writes, slices.Clone(p))
 	if reply := e.answer(p); reply != nil {
 		e.push(reply)
@@ -427,6 +438,10 @@ func (e *emuConn) answer(report []byte) []byte {
 		}
 	case featIdx == 0x03 && fn == fnGetDeviceType:
 		params = []byte{byte(dev.kind)}
+	case featIdx == 0x04 && fn == fnGetHostInfo:
+		params = dev.hostInfo
+	case featIdx == 0x04 && fn == fnSetHost && dev.setHostErr != 0:
+		return []byte{reportShort, devIdx, errSubShort, featIdx, fnSw, dev.setHostErr}
 	}
 	if params == nil {
 		return nil
@@ -523,22 +538,11 @@ func TestSetHost(t *testing.T) {
 	})
 }
 
-// nudgeConn queues its reply only once answerFrom reports have been written,
-// emulating a device that sleeps through the first handshake nudges.
-type nudgeConn struct {
-	reportQueue
-	writes     [][]byte
-	answerFrom int
-	reply      []byte
-}
-
-func (n *nudgeConn) Write(_ context.Context, p []byte) (int, error) {
-	n.writes = append(n.writes, slices.Clone(p))
-	if len(n.writes) >= n.answerFrom {
-		n.push(slices.Clone(n.reply))
-	}
-	return len(p), nil
-}
+// macOS IOKit errors as the HID library renders them.
+var (
+	errReportNotFound     = errors.New("IOHIDDeviceSetReport failed: 0xe00002f0") // kIOReturnNotFound
+	errReportNotPermitted = errors.New("IOHIDDeviceSetReport failed: 0xe00002e2") // kIOReturnNotPermitted (TCC)
+)
 
 // featureWriteEmu fakes a featureReporter: Write fails with writeErr,
 // SendFeatureReport with featureErr; both record their reports.
@@ -548,7 +552,10 @@ type featureWriteEmu struct {
 	writes, features     [][]byte
 }
 
-func (f *featureWriteEmu) Write(_ context.Context, p []byte) (int, error) {
+func (f *featureWriteEmu) Write(ctx context.Context, p []byte) (int, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
 	f.writes = append(f.writes, slices.Clone(p))
 	return len(p), f.writeErr
 }
@@ -559,7 +566,6 @@ func (f *featureWriteEmu) SendFeatureReport(p []byte) error {
 }
 
 func TestFeatureWriteFallback(t *testing.T) {
-	notFound := errors.New("IOHIDDeviceSetReport failed: 0xe00002f0")
 	report := []byte{reportShort, DeviceIndexDirect, 0, fnGetFeature<<4 | swIDMin, 0x00, 0x01, 0x00}
 
 	cases := []struct {
@@ -570,13 +576,12 @@ func TestFeatureWriteFallback(t *testing.T) {
 		wantErr      error // nil means success
 	}{
 		{name: "output report accepted"},
-		{name: "no output report, feature accepted", writeErr: notFound, wantFeatures: 1},
-		{name: "no output report, feature denied", writeErr: notFound,
-			featureErr:   errors.New("IOHIDDeviceSetReport failed: 0xe00002e2"),
-			wantFeatures: 1, wantErr: errors.New("IOHIDDeviceSetReport failed: 0xe00002e2")},
+		{name: "no output report, feature accepted", writeErr: errReportNotFound, wantFeatures: 1},
+		{name: "no output report, feature denied", writeErr: errReportNotFound,
+			featureErr: errReportNotPermitted, wantFeatures: 1, wantErr: errReportNotPermitted},
 		// NotFound passes up: conn.send then tries the long report.
-		{name: "no such report at all", writeErr: notFound, featureErr: notFound,
-			wantFeatures: 1, wantErr: notFound},
+		{name: "no such report at all", writeErr: errReportNotFound, featureErr: errReportNotFound,
+			wantFeatures: 1, wantErr: errReportNotFound},
 		{name: "other write error, no fallback", writeErr: syscall.EINVAL, wantErr: syscall.EINVAL},
 	}
 	for _, c := range cases {
@@ -588,7 +593,7 @@ func TestFeatureWriteFallback(t *testing.T) {
 				if err != nil || n != len(report) {
 					t.Errorf("Write = %d, %v; want %d, nil", n, err, len(report))
 				}
-			} else if !errors.Is(err, c.wantErr) && err.Error() != c.wantErr.Error() {
+			} else if !errors.Is(err, c.wantErr) {
 				t.Errorf("Write error = %v, want %v", err, c.wantErr)
 			}
 			if len(emu.features) != c.wantFeatures {
@@ -601,10 +606,6 @@ func TestFeatureWriteFallback(t *testing.T) {
 	}
 }
 
-// errReportNotFound is how macOS refuses a report its descriptor lacks
-// (kIOReturnNotFound), as the library renders IOKit errors.
-var errReportNotFound = errors.New("IOHIDDeviceSetReport failed: 0xe00002f0")
-
 // descriptorEmu is a featureReporter as macOS presents it: output and
 // feature list the report IDs its descriptor declares per type, and any
 // other report fails with kIOReturnNotFound. Each attempt is logged as type
@@ -616,7 +617,10 @@ type descriptorEmu struct {
 	log             []string
 }
 
-func (d *descriptorEmu) Write(_ context.Context, p []byte) (int, error) {
+func (d *descriptorEmu) Write(ctx context.Context, p []byte) (int, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
 	return len(p), d.set("O", d.output, p)
 }
 
@@ -703,10 +707,9 @@ func TestSendLong(t *testing.T) {
 	})
 
 	runSync(t, "the long write's error is the one returned", func(t *testing.T) {
-		tcc := errors.New("IOHIDDeviceSetReport failed: 0xe00002e2")
-		c := &conn{dev: &fakeConn{shortErr: errReportNotFound, writeErr: tcc}}
-		if _, err := request(t, c); !errors.Is(err, tcc) {
-			t.Errorf("request error = %v, want the Input Monitoring denial %v", err, tcc)
+		c := &conn{dev: &fakeConn{shortErr: errReportNotFound, writeErr: errReportNotPermitted}}
+		if _, err := request(t, c); !errors.Is(err, errReportNotPermitted) {
+			t.Errorf("request error = %v, want the Input Monitoring denial %v", err, errReportNotPermitted)
 		}
 		if c.long {
 			t.Error("a refused long write switched the interface to long reports")
@@ -737,10 +740,10 @@ func TestIsReportRejected(t *testing.T) {
 	}{
 		{"linux EPIPE", syscall.EPIPE, true},
 		{"linux EINVAL", syscall.EINVAL, true},
-		{"macOS report not in descriptor", errors.New("IOHIDDeviceSetReport failed: 0xe00002f0"), true},
+		{"macOS report not in descriptor", errReportNotFound, true},
 		// The Input Monitoring gate is NOT a rejection: it wants the
 		// remediation hint, not a "cannot speak HID++" classification.
-		{"macOS TCC denial", errors.New("IOHIDDeviceSetReport failed: 0xe00002e2"), false},
+		{"macOS TCC denial", errReportNotPermitted, false},
 		{"timeout", context.DeadlineExceeded, false},
 		{"nil", nil, false},
 	}
@@ -757,15 +760,15 @@ func TestSpeaksHIDPP(t *testing.T) {
 	reply := []byte{reportLong, DeviceIndexDirect, 0x00, fnGetFeature<<4 | swIDMin, 0x01}
 
 	runSync(t, "dozing device wakes on a later nudge", func(t *testing.T) {
-		// Answers the second written report: one write per nudge.
-		c := &conn{dev: &nudgeConn{answerFrom: 2, reply: reply}}
+		// Answers after the initial nudge misses.
+		c := &conn{dev: &fakeConn{answerFrom: 2, reply: reply}}
 		if err := c.speaksHIDPP(t.Context()); err != nil {
 			t.Errorf("speaksHIDPP = %v, want nil", err)
 		}
 	})
 
 	runSync(t, "gives up after the attempts", func(t *testing.T) {
-		c := &conn{dev: &nudgeConn{answerFrom: 99, reply: reply}}
+		c := &conn{dev: &fakeConn{answerFrom: 99, reply: reply}}
 		if err := c.speaksHIDPP(t.Context()); !errors.Is(err, context.DeadlineExceeded) {
 			t.Errorf("speaksHIDPP = %v, want DeadlineExceeded", err)
 		}
@@ -776,6 +779,93 @@ func TestSpeaksHIDPP(t *testing.T) {
 		c := &conn{dev: &fakeConn{writeErr: werr}}
 		if err := c.speaksHIDPP(t.Context()); !errors.Is(err, werr) {
 			t.Errorf("speaksHIDPP = %v, want %v", err, werr)
+		}
+	})
+
+	runSync(t, "caller deadline stops after first attempt without wrapping errLocalTimeout", func(t *testing.T) {
+		fc := &fakeConn{}
+		ctx, cancel := context.WithTimeout(t.Context(), probeTimeout/2)
+		defer cancel()
+		err := (&conn{dev: fc}).speaksHIDPP(ctx)
+		if !errors.Is(err, context.DeadlineExceeded) || errors.Is(err, errLocalTimeout) || len(fc.writes) != 1 {
+			t.Fatalf("speaksHIDPP = %v (%d writes), want caller DeadlineExceeded after 1 write", err, len(fc.writes))
+		}
+	})
+
+	runSync(t, "receiver 1.0 fallback leaves budget and speaksReceiver is immediate", func(t *testing.T) {
+		emu := &emuConn{slots: map[uint8]emuDevice{2: {kind: KindMouse, changeHost: true}}}
+		ctx, cancel := context.WithTimeout(t.Context(), 1500*time.Millisecond)
+		defer cancel()
+		start := time.Now()
+		c := &conn{dev: emu}
+		err := c.speaksHIDPP(ctx)
+		on, serr := c.slotOnline(ctx, 2)
+		if err != nil || time.Since(start) != probeTimeout || !on || serr != nil {
+			t.Fatalf("speaksHIDPP/slotOnline failed after %v: err=%v on=%v serr=%v", time.Since(start), err, on, serr)
+		}
+		emu.writes = nil
+		start = time.Now()
+		if err := c.speaksReceiver(t.Context()); err != nil || time.Since(start) != 0 || len(emu.writes) != 1 {
+			t.Fatalf("speaksReceiver = %v in %v (%d writes), want nil in 0 (1 write)", err, time.Since(start), len(emu.writes))
+		}
+	})
+
+	runSync(t, "parent deadline stops immediately without fallback", func(t *testing.T) {
+		fake := &fakeConn{}
+		ctx, cancel := context.WithTimeout(t.Context(), 200*time.Millisecond)
+		defer cancel()
+		if err := (&conn{dev: fake}).speaksHIDPP(ctx); !errors.Is(err, context.DeadlineExceeded) || len(fake.writes) != 1 {
+			t.Fatalf("speaksHIDPP = %v after %d writes, want DeadlineExceeded after 1 write", err, len(fake.writes))
+		}
+	})
+}
+
+func TestOpenCandidates(t *testing.T) {
+	candidates := []*hid.DeviceInfo{
+		{Path: "/dev/hidraw0", UsagePage: 0xFF00},
+		{Path: "/dev/hidraw1", UsagePage: 0x0001},
+	}
+	probe := func(ctx context.Context, c *conn) error { return c.speaksHIDPP(ctx) }
+	for _, tc := range []struct {
+		name    string
+		d0, d1  deviceConn
+		e0      error
+		wantErr error // nil means success
+	}{
+		{"EACCES over EINVAL", nil, &fakeConn{writeErr: syscall.EINVAL}, syscall.EACCES, os.ErrPermission},
+		{"EBUSY over EINVAL", nil, &fakeConn{writeErr: syscall.EINVAL}, syscall.EBUSY, syscall.EBUSY},
+		{"TCC write over silence", &fakeConn{writeErr: errReportNotPermitted}, &fakeConn{}, nil, os.ErrPermission},
+		{"all rejected returns ErrNotHIDPP", &fakeConn{writeErr: syscall.EINVAL}, &fakeConn{writeErr: errReportNotFound}, nil, ErrNotHIDPP},
+		{"working sibling wins", nil, &emuConn{direct: &emuDevice{kind: KindMouse}}, syscall.EACCES, nil},
+	} {
+		runSync(t, tc.name, func(t *testing.T) {
+			c, err := openCandidates(t.Context(), 0x046d, 0xb034, candidates, func(p string) (deviceConn, error) {
+				if p == "/dev/hidraw0" {
+					return tc.d0, tc.e0
+				}
+				return tc.d1, nil
+			}, probe)
+			if tc.wantErr == nil {
+				if err != nil || c == nil {
+					t.Fatalf("openCandidates = (%v, %v), want success", c, err)
+				}
+				return
+			}
+			if !errors.Is(err, tc.wantErr) {
+				t.Fatalf("openCandidates = (%v, %v), want %v", c, err, tc.wantErr)
+			}
+		})
+	}
+	runSync(t, "ctx cancel stops between interfaces", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		var opened []string
+		_, err := openCandidates(ctx, 0x046d, 0xc548, candidates, func(p string) (deviceConn, error) {
+			opened = append(opened, p)
+			cancel()
+			return &fakeConn{writeErr: syscall.EINVAL}, nil
+		}, probe)
+		if !errors.Is(err, context.Canceled) || !slices.Equal(opened, []string{"/dev/hidraw0"}) {
+			t.Fatalf("err=%v opened=%v, want Canceled after first interface", err, opened)
 		}
 	})
 }
@@ -881,8 +971,8 @@ func TestMoveTo(t *testing.T) {
 	})
 
 	runSync(t, "a HID++ error reply to setHost is a failure", func(t *testing.T) {
-		fake := &errorOnSetHost{emuConn: emuConn{direct: &emuDevice{kind: KindMouse, changeHost: true}}}
-		sent, err := (&conn{dev: fake}).moveTo(t.Context(), Target{VID: 0x046d, PID: 0xb035}, 1)
+		emu := &emuConn{direct: &emuDevice{kind: KindMouse, changeHost: true, setHostErr: 0x06}}
+		sent, err := (&conn{dev: emu}).moveTo(t.Context(), Target{VID: 0x046d, PID: 0xb035}, 1)
 		var herr *Error
 		if !sent || !errors.As(err, &herr) {
 			t.Fatalf("moveTo = %v, %v; want sent with a *Error", sent, err)
@@ -895,37 +985,27 @@ func TestMoveTo(t *testing.T) {
 // mouse wakes after probeTimeout and answers both buffered slotOnline nudges.
 type sleepingBoltSlot struct {
 	emuConn
-	held [][]byte
+	held []byte
 }
 
-func (s *sleepingBoltSlot) Write(_ context.Context, p []byte) (int, error) {
+func (s *sleepingBoltSlot) Write(ctx context.Context, p []byte) (int, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
 	s.writes = append(s.writes, slices.Clone(p))
 	reply := s.answer(p)
 	if len(s.writes) == 1 {
-		if reply != nil {
-			s.held = append(s.held, reply)
-		}
+		s.held = reply
 		return len(p), nil
 	}
-	for _, h := range s.held {
-		s.push(h)
+	if s.held != nil {
+		s.push(s.held)
+		s.held = nil
 	}
-	s.held = nil
 	if reply != nil {
 		s.push(reply)
 	}
 	return len(p), nil
-}
-
-// errorOnSetHost answers setHost with a HID++ error reply.
-type errorOnSetHost struct{ emuConn }
-
-func (e *errorOnSetHost) Write(ctx context.Context, p []byte) (int, error) {
-	if p[3]>>4 == fnSetHost {
-		e.push([]byte{reportShort, p[1], errSubShort, p[2], p[3], 0x06})
-		return len(p), nil
-	}
-	return e.emuConn.Write(ctx, p)
 }
 
 func TestParseTarget(t *testing.T) {
@@ -984,26 +1064,188 @@ func TestSwIDRotation(t *testing.T) {
 		// Reply carries the first lookup's swID (0x08): if nudge 2 rotated to
 		// 0x09, a 1-deep receiver answering nudge 1 after 700ms would be
 		// rejected.
-		nudge := &nudgeConn{
+		fake := &fakeConn{
 			answerFrom: 2,
 			reply:      []byte{reportShort, 5, 0x00, fnGetFeature<<4 | swIDMin, 0x04},
 		}
-		c := &conn{dev: nudge}
+		c := &conn{dev: fake}
 		feat, err := c.getFeatureNudged(t.Context(), 5, featChangeHost)
 		if err != nil || feat != 0x04 {
 			t.Fatalf("first getFeatureNudged = %d, %v; want 4, nil", feat, err)
 		}
-		if len(nudge.writes) != 2 || nudge.writes[0][3]&0x0F != swIDMin || nudge.writes[1][3]&0x0F != swIDMin {
-			t.Fatalf("first lookup writes = %x, want two nudges with swID %#x", nudge.writes, swIDMin)
+		if len(fake.writes) != 2 || fake.writes[0][3]&0x0F != swIDMin || fake.writes[1][3]&0x0F != swIDMin {
+			t.Fatalf("first lookup writes = %x, want two nudges with swID %#x", fake.writes, swIDMin)
 		}
 
-		nudge.reply = []byte{reportShort, 5, 0x00, fnGetFeature<<4 | (swIDMin + 1), 0x04}
+		fake.reply = []byte{reportShort, 5, 0x00, fnGetFeature<<4 | (swIDMin + 1), 0x04}
 		feat, err = c.getFeatureNudged(t.Context(), 5, featChangeHost)
 		if err != nil || feat != 0x04 {
 			t.Fatalf("second getFeatureNudged = %d, %v; want 4, nil", feat, err)
 		}
-		if got := nudge.writes[len(nudge.writes)-1][3] & 0x0F; got != swIDMin+1 {
+		if got := fake.writes[len(fake.writes)-1][3] & 0x0F; got != swIDMin+1 {
 			t.Errorf("second lookup swID = %#x, want %#x", got, swIDMin+1)
+		}
+	})
+}
+
+func TestCurrentChannel(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		for _, tc := range []struct {
+			dev    emuDevice
+			wantCh uint8
+			want   error
+		}{
+			{emuDevice{changeHost: true, hostInfo: []byte{3, 0, 0}}, 1, nil},
+			{emuDevice{changeHost: true, hostInfo: []byte{3, 2, 0}}, 3, nil},
+			{emuDevice{changeHost: false}, 0, ErrNoChangeHost},
+			{emuDevice{changeHost: true, hostInfo: []byte{3}}, 0, nil},       // short
+			{emuDevice{changeHost: true, hostInfo: []byte{3, 3, 0}}, 0, nil}, // index >= count
+			{emuDevice{changeHost: true, hostInfo: []byte{4, 3, 0}}, 0, nil}, // > MaxChannel
+		} {
+			ch, err := (&conn{dev: &emuConn{direct: &tc.dev}}).currentChannel(t.Context(), DeviceIndexDirect)
+			if tc.wantCh != 0 && (err != nil || ch != tc.wantCh) ||
+				tc.wantCh == 0 && (err == nil || (tc.want != nil && !errors.Is(err, tc.want))) {
+				t.Errorf("%+v: got (%d, %v), want (%d, %v)", tc.dev, ch, err, tc.wantCh, tc.want)
+			}
+		}
+		start := time.Now()
+		if _, err := (&conn{dev: &emuConn{direct: &emuDevice{changeHost: true}}}).currentChannel(t.Context(), DeviceIndexDirect); !errors.Is(err, context.DeadlineExceeded) || time.Since(start) != probeTimeout {
+			t.Fatalf("silent getHostInfo = %v in %v, want DeadlineExceeded in %v", err, time.Since(start), probeTimeout)
+		}
+	})
+}
+
+func TestProbeChangeHost(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		for _, tc := range []struct {
+			ch   bool
+			want ChangeHostSupport
+		}{
+			{true, ChangeHostSupported},
+			{false, ChangeHostUnsupported},
+		} {
+			inv, err := (&conn{dev: &emuConn{direct: &emuDevice{kind: KindMouse, changeHost: tc.ch}}}).probe(t.Context())
+			if err != nil || inv.Kind != KindMouse || inv.ChangeHost != tc.want {
+				t.Fatalf("direct(changeHost=%v) = %+v, %v; want %v", tc.ch, inv, err, tc.want)
+			}
+		}
+		if got, err := (&conn{dev: &fakeConn{}}).probeChangeHost(t.Context(), DeviceIndexDirect); err != nil || got != ChangeHostUnknown {
+			t.Fatalf("timed-out probeChangeHost = (%v, %v), want (ChangeHostUnknown, nil)", got, err)
+		}
+		if _, err := (&conn{dev: &fakeConn{writeErr: syscall.EIO}}).probeChangeHost(t.Context(), DeviceIndexDirect); !errors.Is(err, syscall.EIO) {
+			t.Fatalf("transport error probeChangeHost = %v, want EIO", err)
+		}
+		inv, err := (&conn{dev: &emuConn{slots: map[uint8]emuDevice{
+			1: {kind: KindKeyboard, changeHost: true},
+			2: {kind: KindMouse, changeHost: false},
+			3: {kind: KindMouse, changeHost: true, offline: true},
+		}}}).probe(t.Context())
+		want := []PairedDevice{
+			{Index: 1, Kind: KindKeyboard, Online: true, ChangeHost: ChangeHostSupported},
+			{Index: 2, Kind: KindMouse, Online: true, ChangeHost: ChangeHostUnsupported},
+			{Index: 3, Kind: KindMouse, Online: false, ChangeHost: ChangeHostUnknown},
+		}
+		if err != nil || inv.Kind != KindReceiver || !slices.Equal(inv.Paired, want) {
+			t.Fatalf("receiver probe = %+v, %v; want %+v", inv, err, want)
+		}
+
+		// Context cancellation on slot 1 or mid-scan must fail with context.Canceled.
+		for _, failSlot := range []byte{0, 1} {
+			pctx, cancel := context.WithCancel(t.Context())
+			emu := &emuConn{slots: map[uint8]emuDevice{1: {kind: KindKeyboard, changeHost: true}}}
+			cancelOnSlot := &scriptConn{onWrite: func(q *reportQueue, p []byte) error {
+				if p[2] == subRegReadLong && p[3] == regReceiverInfoAddr && p[4] == subPairingUnifying+failSlot {
+					cancel()
+					return context.Canceled
+				}
+				if r := emu.answer(p); r != nil {
+					q.push(r)
+				}
+				return nil
+			}}
+			if inv, err := (&conn{dev: cancelOnSlot}).probe(pctx); !errors.Is(err, context.Canceled) {
+				t.Fatalf("cancelled receiver probe (slot %d) = (%+v, %v), want context.Canceled", failSlot+1, inv, err)
+			}
+			cancel()
+		}
+
+		// Transport errors during slotOnline or pairing reads must fail instead of returning a truncated table.
+		emu := &emuConn{slots: map[uint8]emuDevice{1: {kind: KindKeyboard, changeHost: true}}}
+		eioOnSlotOnline := &scriptConn{onWrite: func(q *reportQueue, p []byte) error {
+			if p[1] == 1 && p[2] == 0 {
+				return syscall.EIO
+			}
+			if r := emu.answer(p); r != nil {
+				q.push(r)
+			}
+			return nil
+		}}
+		if inv, err := (&conn{dev: eioOnSlotOnline}).probe(t.Context()); !errors.Is(err, syscall.EIO) {
+			t.Fatalf("slotOnline EIO probe = (%+v, %v), want EIO", inv, err)
+		}
+	})
+}
+
+type scriptConn struct {
+	reportQueue
+	onWrite func(*reportQueue, []byte) error
+}
+
+func (s *scriptConn) Write(ctx context.Context, p []byte) (int, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	if err := s.onWrite(&s.reportQueue, p); err != nil {
+		return 0, err
+	}
+	return len(p), nil
+}
+
+func TestProbeSlotsAndEvents(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		dev := &scriptConn{onWrite: func(q *reportQueue, p []byte) error {
+			slot, fnSw := p[1], p[3]
+			switch slot {
+			case 1:
+				q.push([]byte{reportShort, 1, 0x00, fnSw, 0x00, 0, 0})
+			case 2:
+				q.push([]byte{reportShort, 2, errSubShort, 0x00, fnSw, 0x09, 0})
+			case 3:
+				// Mid-probe: slot 1 detaches, slot 2 attaches; slot 3 is offline then attaches on same handle.
+				q.push([]byte{reportShort, 1, subDeviceConnection, 0x04, linkNotEstablished, 0, 0})
+				q.push([]byte{reportShort, 2, subDeviceConnection, 0x04, 0, 0, 0})
+				q.push([]byte{reportShort, 3, errSubShort, 0x00, fnSw, 0x09, 0})
+				q.push([]byte{reportShort, 3, subDeviceConnection, 0x04, 0, 0, 0})
+			}
+			return nil
+		}}
+		c := &conn{dev: dev}
+		gotInitial, err := c.probeSlots(ctx, []uint8{1, 2, 3})
+		if err != nil {
+			t.Fatalf("probeSlots: %v", err)
+		}
+		if !slices.Equal(gotInitial, []uint8{2}) {
+			t.Fatalf("initial = %v, want [2]", gotInitial)
+		}
+		w := &SlotWatcher{c: c, vid: 0x046d, pid: 0xc548}
+		var gotEv LinkEvent
+		for ev, err := range w.Events(ctx) {
+			if err != nil {
+				t.Fatalf("Events: %v", err)
+			}
+			gotEv = ev
+			break
+		}
+		if gotEv != (LinkEvent{Slot: 3, Established: true}) {
+			t.Fatalf("ev = %+v, want {Slot:3 Established:true}", gotEv)
+		}
+
+		// A receiver transport error during probing must surface instead of marking slots offline.
+		werr := errors.New("receiver unplugged")
+		if _, err := (&conn{dev: &fakeConn{writeErr: werr}}).probeSlots(ctx, []uint8{1}); !errors.Is(err, werr) {
+			t.Fatalf("probeSlots transport error = %v, want %v", err, werr)
 		}
 	})
 }

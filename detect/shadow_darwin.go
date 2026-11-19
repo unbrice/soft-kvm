@@ -2,8 +2,10 @@
 //
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-// shadow_darwin.go: kernelShadow for macOS. There are no kernel receiver
-// shadows on macOS: Bluetooth HID++ peripherals are real HID nodes.
+// shadow_darwin.go: kernelShadow stub for macOS.
+//
+// There are no kernel receiver shadows on macOS: Bluetooth HID++ peripherals
+// are real HID nodes.
 
 package detect
 
