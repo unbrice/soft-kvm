@@ -83,11 +83,13 @@ type Command struct {
 // activation takes, under its activation: connect refuses take-screen and
 // take-hid in -D.
 func command(argv []string, activating bool, activation int64) Command {
-	switch {
-	case activating && argv[0] == TakeScreen:
-		return Command{TakeScreen: activation}
-	case activating && argv[0] == TakeHID:
-		return Command{TakeHID: activation}
+	if activating && len(argv) > 0 {
+		switch argv[0] {
+		case TakeScreen:
+			return Command{TakeScreen: activation}
+		case TakeHID:
+			return Command{TakeHID: activation}
+		}
 	}
 	return Command{Argv: argv}
 }
@@ -168,6 +170,9 @@ func (h *handled) add(r record) {
 	if r.ownership != nil {
 		h.ownership = *r.ownership
 	}
+	if r.clearSeqs {
+		clear(h.seqs)
+	}
 	maps.Copy(h.seqs, r.seqs)
 }
 
@@ -245,13 +250,14 @@ func (l *rateLimiter) limitedUntil(now time.Time, key state.AssignmentKey) (time
 // when it makes BreakerMax attempts of key within BreakerWindow.
 func (l *rateLimiter) count(now time.Time, key state.AssignmentKey) {
 	cutoff := now.Add(-max(l.cfg.BreakerWindow, l.cfg.Cooldown))
+	windowCutoff := now.Add(-l.cfg.BreakerWindow)
 	inWindow := 1
 	var kept []time.Time
 	for _, at := range l.recent[key] {
 		if at.After(cutoff) {
 			kept = append(kept, at)
 		}
-		if at.After(now.Add(-l.cfg.BreakerWindow)) {
+		if at.After(windowCutoff) {
 			inWindow++
 		}
 	}
@@ -367,6 +373,7 @@ func (t *assignmentTask) arrivalDeadline(window time.Duration) time.Time {
 type record struct {
 	ownership *ownership                        // the ownership to record, if any
 	seqs      map[state.AssignmentKey]state.Seq // the seq of each assignment to record
+	clearSeqs bool                              // drop all previously recorded seqs (server state reset)
 }
 
 // String names the record in logs.
@@ -486,10 +493,12 @@ func (j *job) deadlines(maxAttempts int, spacing, window time.Duration, holdUnti
 		}
 	}
 	for _, t := range j.assignments {
-		if t.status == awaitingArrival {
+		switch {
+		case t.status == awaitingArrival:
 			ds = append(ds, t.arrivalDeadline(window))
-		}
-		if t.status == pending || t.retriable(maxAttempts) {
+		case t.status == pending:
+			ds = append(ds, holdUntil)
+		case t.retriable(maxAttempts):
 			d := t.retryAt(spacing)
 			if holdUntil.After(d) {
 				d = holdUntil
@@ -510,9 +519,11 @@ func (j *job) reportRun(results []error) (ok bool) {
 			continue
 		}
 		ok = true
-		err := errors.New("no result for it")
+		var err error
 		if i < len(results) {
 			err = results[i]
+		} else {
+			err = errors.New("no result for it")
 		}
 		i++
 		t.report(err)
@@ -551,8 +562,9 @@ func (j *job) reportGiveAway(now time.Time, key state.AssignmentKey, err error) 
 }
 
 // applyState brings the job up to date with the newest state s, as host me
-// sees it: it drops the tasks s no longer calls for, and finishes the devices
-// s shows arrived. It is idempotent, so it runs on every step of the job.
+// sees it: it finishes the devices s shows arrived before dropping tasks s no
+// longer calls for, so an arrival coinciding with an owner or liveness change
+// settles cleanly. It is idempotent, so it runs on every step of the job.
 func (j *job) applyState(s *state.ServerState, me string) {
 	if s == nil {
 		return
@@ -562,9 +574,12 @@ func (j *job) applyState(s *state.ServerState, me string) {
 			t.drop(reason)
 		}
 	}
+	if len(j.assignments) == 0 {
+		return
+	}
 	current := assignmentsByKey(s)
-	j.dropExpiredAssignments(s, current)
 	j.markArrived(current)
+	j.dropExpiredAssignments(s, current)
 }
 
 // commandsExpired says why s no longer calls for the job's commands, "" when
@@ -678,8 +693,8 @@ func assignmentsByKey(s *state.ServerState) map[state.AssignmentKey]state.Assign
 }
 
 // claimHold is how long after emitting a claim this host holds back giving
-// assignments away while it is not yet the server owner, covering the agent's
-// 4-attempt claim retry budget (each bounded to 5 s plus exponential backoff).
+// assignments away while it is not yet the server owner, covering candidate
+// failover (stale cache timeout plus mDNS discovery) and claim retry backoff.
 const claimHold = 30 * time.Second
 
 // Decider is the pure decision state machine: no I/O, no goroutines, no clock.
@@ -701,22 +716,20 @@ type Decider struct {
 	// given away: a reason is logged again only once it changed.
 	reasons map[state.AssignmentKey]string
 
-	// lastAttach is when the last attach edge arrived, lastDetach when all
-	// watched devices were last absent, and claimedAttach the attach the last
-	// claim answered: a claim waits while an attach is unanswered and newer
-	// than the last detach. lastClaim is when the last unfulfilled claim was
-	// emitted.
-	lastAttach    time.Time
-	lastDetach    time.Time
-	claimedAttach time.Time
+	// pendingAttach is when the latest unanswered, uncancelled attach edge
+	// arrived (zero when no attach is pending). lastClaim is when the last
+	// unfulfilled claim was emitted.
+	pendingAttach time.Time
 	lastClaim     time.Time
 }
 
 // NewDecider creates a decider initialized from the persisted agent.json
-// record. When rec is nil (no agent.json yet), the first State observation
-// adopts the server's owner, activation, and assignments as already handled
-// without running commands or switching anything, because assignments older
-// than this agent say nothing about where the monitor currently points.
+// record. When rec is nil (fresh install), the first State observation adopts
+// the server's current state as already handled without switching anything,
+// because assignments older than this agent say nothing about where the
+// monitor currently points. If this host already claimed ownership before that
+// first State arrived and now owns on the server, ownership is left unhandled
+// so -A still runs.
 func NewDecider(cfg DeciderConfig, rec *state.AgentState) (*Decider, error) {
 	m := &Decider{
 		cfg:     cfg,
@@ -751,7 +764,7 @@ func (m *Decider) Decide(now time.Time, o Observation) (ds []Decision, wake time
 	case o.Attach:
 		m.handleAttach(now)
 	case o.Detach:
-		m.handleDetach(now)
+		m.handleDetach()
 	case o.Ran != nil:
 		ds = append(ds, m.handleRan(o.Ran)...)
 	case o.GaveAway != nil:
@@ -762,50 +775,70 @@ func (m *Decider) Decide(now time.Time, o Observation) (ds []Decision, wake time
 	return ds, m.wakeAt(now)
 }
 
+// Disconnected clears the cached server snapshot when the watcher loses its
+// session or a new guards-up generation starts, so stale pre-disconnect state
+// is neither reconciled nor trusted to skip a claim hold.
+func (m *Decider) Disconnected() {
+	m.latest = nil
+}
+
 // handleState processes a State observation, adopting the server's baseline on
 // a fresh install (when no agent.json existed) and clearing any pending claim
-// hold once ownership or activation advances to this host.
+// hold once the server shows this host as the owner.
 func (m *Decider) handleState(s *state.ServerState) []Decision {
-	if s.Owner == m.cfg.ID && (m.handled == nil || m.handled.ownership.owner != m.cfg.ID || s.Activation != m.handled.ownership.activation) {
+	selfClaimed := !m.lastClaim.IsZero()
+	if s.Owner == m.cfg.ID {
 		m.lastClaim = time.Time{}
 	}
-	if m.handled == nil {
-		m.handled = &handled{
-			ownership: ownership{owner: s.Owner, activation: s.Activation},
-			seqs:      make(map[state.AssignmentKey]state.Seq, len(s.Assignments)),
-		}
-		for _, a := range s.Assignments {
-			m.handled.seqs[a.Key()] = a.Seq
-		}
-		return []Decision{{
-			Save: m.handled.agentState(),
-			Log: fmt.Sprintf("adopted owner %q, activation %d and %d assignments from server; nothing runs on first reconcile",
-				s.Owner, s.Activation, len(s.Assignments)),
-		}}
-	}
 	m.latest = s
-	return nil
+	if m.handled != nil {
+		return nil
+	}
+	var own ownership
+	var logMsg string
+	if selfClaimed && s.Owner == m.cfg.ID {
+		// This host already emitted a claim before seeing the first state,
+		// so the server's current ownership may be the result of that
+		// startup self-claim; leave ownership unhandled so -A still runs.
+		logMsg = fmt.Sprintf("adopted %d assignments from server; reconciling startup self-claim (owner %q, activation %d)",
+			len(s.Assignments), s.Owner, s.Activation)
+	} else {
+		own = ownership{owner: s.Owner, activation: s.Activation}
+		logMsg = fmt.Sprintf("adopted owner %q, activation %d and %d assignments from server; nothing runs on first reconcile",
+			s.Owner, s.Activation, len(s.Assignments))
+	}
+	m.handled = &handled{
+		ownership: own,
+		seqs:      make(map[state.AssignmentKey]state.Seq, len(s.Assignments)),
+	}
+	for _, a := range s.Assignments {
+		m.handled.seqs[a.Key()] = a.Seq
+	}
+	return []Decision{{
+		Save: m.handled.agentState(),
+		Log:  logMsg,
+	}}
 }
 
 // handleAttach processes a receiver attach edge: the claim waits Settle after
 // the last one, so a flapping receiver claims once it is stable.
 func (m *Decider) handleAttach(now time.Time) {
-	m.lastAttach = now
+	m.pendingAttach = now
 }
 
 // handleDetach records that no watched trigger device is present, cancelling
 // any unsettled attach.
-func (m *Decider) handleDetach(now time.Time) {
-	m.lastDetach = now
+func (m *Decider) handleDetach() {
+	m.pendingAttach = time.Time{}
 }
 
-// claimAt is when to claim the ownership: Settle after an attach no claim
-// answered yet and no detach has cancelled; zero when none is pending.
+// claimAt is when to claim the ownership: Settle after a pending attach; zero
+// when none is pending.
 func (m *Decider) claimAt() time.Time {
-	if m.lastAttach.Equal(m.claimedAttach) || !m.lastAttach.After(m.lastDetach) {
+	if m.pendingAttach.IsZero() {
 		return time.Time{}
 	}
-	return m.lastAttach.Add(m.cfg.Settle)
+	return m.pendingAttach.Add(m.cfg.Settle)
 }
 
 // holdUntil reports until when giving assignments away is held back because this
@@ -815,7 +848,7 @@ func (m *Decider) holdUntil(now time.Time) time.Time {
 	if c := m.claimAt(); !c.IsZero() {
 		return c.Add(claimHold)
 	}
-	if !m.lastClaim.IsZero() && (m.latest == nil || m.latest.Owner != m.cfg.ID) {
+	if !m.lastClaim.IsZero() {
 		if until := m.lastClaim.Add(claimHold); now.Before(until) {
 			return until
 		}
@@ -847,7 +880,8 @@ func (m *Decider) handleGaveAway(now time.Time, d *AssignmentGivenAway) []Decisi
 // needed), in strict priority order:
 //  1. Activation edge (ownership came to this host, or its activation bumped).
 //  2. Deactivation edge (ownership moved away from this host to another non-empty owner).
-//  3. Pending assignments for other hosts that pass every give-away gate.
+//  3. Server reset (empty owner, activation 0, no assignments: clear recorded state without running -D).
+//  4. Pending assignments for other hosts that pass every give-away gate.
 //
 // Reconciling the same state again is a no-op once its job settles because
 // every job records what it handled.
@@ -864,6 +898,12 @@ func (m *Decider) reconcile(now time.Time, s *state.ServerState) (*job, []Decisi
 	case s.Owner != me && s.Owner != "" && last.owner == me:
 		return ownershipChangeJob(s, m.cfg.OnDeactivation, false), []Decision{{
 			Log: fmt.Sprintf("deactivating: ownership went to %q", s.Owner)}}
+	case s.Owner == "" && s.Activation == 0 && len(s.Assignments) == 0 && (last != (ownership{}) || len(m.handled.seqs) > 0):
+		// Server state was wiped or reset: clear recorded ownership and seqs
+		// without running -D so a subsequent claim by this host at activation
+		// 1 still runs -A and new takes reusing low seq numbers are not skipped.
+		return &job{record: record{ownership: &ownership{}, clearSeqs: true}}, []Decision{{
+			Log: "server has no owner; clearing recorded state without deactivating"}}
 	}
 	ps := pendingAssignments(now, s, me, *m.handled, &m.limiter, m.holdUntil(now))
 	return giveAwayJob(ps), m.explain(ps)
@@ -1015,10 +1055,13 @@ func (m *Decider) maxAttempts() int { return 1 + m.cfg.SwitchRetries }
 // ending a job calls for the next job.
 func (m *Decider) advanceTime(now time.Time, ds *[]Decision) {
 	for {
+		c := m.claimAt()
 		switch {
-		case !m.claimAt().IsZero() && !m.claimAt().After(now):
-			m.claimedAttach = m.lastAttach
-			m.lastClaim = now
+		case !c.IsZero() && !c.After(now):
+			m.pendingAttach = time.Time{}
+			if m.latest == nil || m.latest.Owner != m.cfg.ID {
+				m.lastClaim = now
+			}
 			*ds = append(*ds, Decision{Claim: m.cfg.ID, Log: fmt.Sprintf("claim %q", m.cfg.ID)})
 		case m.job != nil:
 			m.advanceJob(now, ds)
