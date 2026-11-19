@@ -7,7 +7,6 @@
 package platform
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -18,15 +17,18 @@ import (
 	"time"
 )
 
-// cancelWaitDelay bounds how long CommandContext waits after sending SIGTERM
+// cancelWaitDelay bounds how long commandContext waits after sending SIGTERM
 // before falling back to SIGKILL and closing child I/O pipes.
 const cancelWaitDelay = 2 * time.Second
 
-// CommandContext builds an *exec.Cmd that cancels gracefully: unlike the
+// errEmptyArgv is returned when a caller passes an empty argv slice.
+var errEmptyArgv = errors.New("empty argv")
+
+// commandContext builds an *exec.Cmd that cancels gracefully: unlike the
 // stdlib default (immediate SIGKILL), it sends SIGTERM first and withholds
 // SIGKILL for cancelWaitDelay so tools such as ddcutil are not terminated
 // mid-I²C transaction.
-func CommandContext(ctx context.Context, argv []string) *exec.Cmd {
+func commandContext(ctx context.Context, argv []string) *exec.Cmd {
 	cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
 	cmd.Cancel = func() error {
 		err := cmd.Process.Signal(syscall.SIGTERM)
@@ -48,22 +50,23 @@ func Run(ctx context.Context, argv []string) error {
 }
 
 // Output is Run for callers that read what the child printed: it returns the
-// combined stdout and stderr alongside the same error.
+// combined stdout and stderr alongside the same error, wrapping context.Cause(ctx)
+// when cancellation ended the child (os/exec reports only *exec.ExitError on SIGTERM).
 func Output(ctx context.Context, argv []string) ([]byte, error) {
 	if len(argv) == 0 {
-		return nil, errors.New("empty argv")
+		return nil, errEmptyArgv
 	}
-	cmd := CommandContext(ctx, argv)
-	var out bytes.Buffer
-	cmd.Stdout = &out
-	cmd.Stderr = &out
-	if err := cmd.Run(); err != nil {
-		if tail := strings.TrimSpace(out.String()); tail != "" {
-			return out.Bytes(), fmt.Errorf("%s: %w: %s", argv[0], err, tail)
+	out, err := commandContext(ctx, argv).CombinedOutput()
+	if err != nil {
+		if cerr := context.Cause(ctx); cerr != nil && !errors.Is(err, cerr) {
+			err = fmt.Errorf("%w: %w", cerr, err)
 		}
-		return out.Bytes(), fmt.Errorf("%s: %w", argv[0], err)
+		if tail := strings.TrimSpace(string(out)); tail != "" {
+			return out, fmt.Errorf("%s: %w: %s", argv[0], err, tail)
+		}
+		return out, fmt.Errorf("%s: %w", argv[0], err)
 	}
-	return out.Bytes(), nil
+	return out, nil
 }
 
 // ShellArgv wraps a --notify-cmd string for `sh -c`. Its per-OS defaults carry

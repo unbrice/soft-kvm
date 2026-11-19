@@ -2,12 +2,13 @@
 //
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-// detect_hid.go: HID attach detector for Linux and macOS using
-// github.com/telesma-app/hid (netlink uevents on Linux hidraw, IOHIDManager
-// matching callbacks on macOS — purego FFI, no cgo, no forked processes).
-// Matches any configured slotless VID:PID target: a USB receiver moved by a
-// switch, or a Bluetooth peripheral (HID over Bluetooth surfaces as a standard
-// HID node on both OSes).
+// detect_hid.go: HID attach detector for slotless VID:PID targets.
+//
+// Uses github.com/telesma-app/hid (netlink uevents on Linux hidraw,
+// IOHIDManager matching callbacks on macOS — purego FFI, no cgo, no forked
+// processes). Matches any configured slotless VID:PID target: a USB receiver
+// moved by a switch, or a Bluetooth peripheral (HID over Bluetooth surfaces as
+// a standard HID node on both OSes).
 
 package detect
 
@@ -15,6 +16,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"slices"
 
 	"github.com/telesma-app/hid"
 )
@@ -83,24 +85,12 @@ func (d *HIDDetector) matches(info *hid.DeviceInfo) bool {
 	if info == nil {
 		return false
 	}
-	for _, t := range d.targets {
-		if info.VendorID == t.vid && info.ProductID == t.pid {
-			return true
-		}
-	}
-	return false
+	return slices.Contains(d.targets, vidpid{info.VendorID, info.ProductID})
 }
 
 // run watches HID device events until ctx is cancelled, reporting the startup
 // snapshot, each absent→present target edge, and transitions to all-absent.
 func (d *HIDDetector) run(ctx context.Context, id int, reports chan<- sourceReport) error {
-	reported := false
-	defer func() {
-		if !reported {
-			reports <- sourceReport{source: id, initial: true}
-		}
-	}()
-
 	w, err := hid.Watch()
 	if err != nil {
 		return fmt.Errorf("hid watch: %w", err)
@@ -136,8 +126,7 @@ func (d *HIDDetector) run(ctx context.Context, id int, reports chan<- sourceRepo
 			"vid", fmt.Sprintf("%04x", first.VendorID),
 			"pid", fmt.Sprintf("%04x", first.ProductID))
 	}
-	reported = true
-	reports <- sourceReport{source: id, initial: true, edge: first != nil, present: p.any()}
+	reports <- sourceReport{source: id, present: p.any()}
 
 	for {
 		select {

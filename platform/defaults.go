@@ -2,8 +2,7 @@
 //
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-// defaults.go: binary naming and coordinator state path defaults shared across
-// operating systems.
+// defaults.go: shared binary naming and coordinator state path defaults.
 
 // Package platform provides OS-specific defaults, switching guards, child
 // process execution conventions, and terminal detection. It imports nothing

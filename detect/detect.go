@@ -2,8 +2,7 @@
 //
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-// detect.go: HID device enumeration, monitor probing, --trigger suggestions,
-// and --declare-hid / --declare-screen generation for the connect subcommand.
+// detect.go: HID enumeration, monitor probing, and connect flag suggestions.
 
 // Package detect enumerates local HID devices and monitors to suggest
 // soft-kvm connect wiring, and implements the combined HID and Logitech
@@ -16,11 +15,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
+	"maps"
 	"os"
 	"slices"
 	"strconv"
 	"strings"
-	"syscall"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -42,8 +43,7 @@ func Dim(w io.Writer, s string) string {
 
 // dimComments dims the #-comment lines, leaving the commands as the only
 // unstyled lines. Each line carries its own reset, so a line-oriented pipe
-// never leaks the attribute. color is a parameter, not a wantsColor call,
-// so the tests exercise both renderings.
+// never leaks the attribute.
 func dimComments(s string, color bool) string {
 	if !color {
 		return s
@@ -91,7 +91,7 @@ func Run(ctx context.Context, w io.Writer) error {
 	if err != nil {
 		return fmt.Errorf("enumerate HID devices: %w", err)
 	}
-	probed := probeAll(ctx, devices)
+	probed := probeAll(ctx, devices, hidpp.Probe)
 	sctx, cancel := context.WithTimeout(ctx, screenBudget)
 	report := screen.Probe(sctx, platform.Output)
 	cancel()
@@ -281,7 +281,12 @@ func buildWiring(devices []probedDevice, r screen.Report, channels map[hidpp.Tar
 		base := decls[i].name
 		models[base] = append(models[base], i)
 		for n := 2; used[decls[i].name]; n++ {
-			decls[i].name = base + "-" + strconv.Itoa(n)
+			suffix := "-" + strconv.Itoa(n)
+			stem := base
+			if maxStem := hidpp.MaxNameLen - len(suffix); len(stem) > maxStem {
+				stem = strings.TrimRight(stem[:maxStem], "-")
+			}
+			decls[i].name = stem + suffix
 		}
 		used[decls[i].name] = true
 	}
@@ -331,11 +336,14 @@ func triggerTargets(devices []probedDevice) (kbd, mouse []kindTarget) {
 			continue
 		}
 		target := hidpp.Target{VID: dev.key.vid, PID: dev.key.pid}
+		// A direct HID++ mouse may also expose keyboard shortcut usages; trust
+		// the HID++ device kind so it is not suggested as a keyboard trigger.
+		if dev.probedKind() == hidpp.KindMouse {
+			mouse = append(mouse, kindTarget{hidpp.KindMouse, dev.product, target})
+			continue
+		}
 		if dev.hasKeyboard() {
 			kbd = append(kbd, kindTarget{hidpp.KindKeyboard, dev.product, target})
-		}
-		if dev.status == probeOK && dev.inv.Kind == hidpp.KindMouse {
-			mouse = append(mouse, kindTarget{hidpp.KindMouse, dev.product, target})
 		}
 	}
 	return kbd, mouse
@@ -375,10 +383,13 @@ type kindTarget struct {
 	target hidpp.Target
 }
 
-// hidTargets lists the keyboards and mice the HID++ scan found: a receiver's
-// peripherals are declared per pairing slot (1-6) — a receiver's bare VID:PID
-// is always present, so take-hid would mark it as already arrived and nothing
-// would move — while a standalone peripheral is declared by its own VID:PID.
+// hidTargets lists the Easy-Switch keyboards and mice the HID++ scan found: a
+// receiver's peripherals are declared per pairing slot (1-6) — a receiver's
+// bare VID:PID is always present, so take-hid would mark it as already arrived
+// and nothing would move — while a standalone peripheral is declared by its own
+// VID:PID. A device is excluded only when Probe definitively confirmed it lacks
+// changeHost (0x1814); offline receiver slots and failed feature queries stay
+// included rather than being silently dropped.
 // Kernel shadows are left out: their receiver names them.
 func hidTargets(devices []probedDevice) []kindTarget {
 	var out []kindTarget
@@ -389,12 +400,14 @@ func hidTargets(devices []probedDevice) []kindTarget {
 		switch dev.inv.Kind {
 		case hidpp.KindReceiver:
 			for _, p := range dev.inv.Paired {
-				if p.Kind == hidpp.KindKeyboard || p.Kind == hidpp.KindMouse {
+				if (p.Kind == hidpp.KindKeyboard || p.Kind == hidpp.KindMouse) && p.ChangeHost != hidpp.ChangeHostUnsupported {
 					out = append(out, kindTarget{p.Kind, p.Name, hidpp.Target{VID: dev.key.vid, PID: dev.key.pid, Slot: p.Index}})
 				}
 			}
 		case hidpp.KindKeyboard, hidpp.KindMouse:
-			out = append(out, kindTarget{dev.inv.Kind, dev.product, hidpp.Target{VID: dev.key.vid, PID: dev.key.pid}})
+			if dev.inv.ChangeHost != hidpp.ChangeHostUnsupported {
+				out = append(out, kindTarget{dev.inv.Kind, dev.product, hidpp.Target{VID: dev.key.vid, PID: dev.key.pid}})
+			}
 		}
 	}
 	return out
@@ -426,12 +439,14 @@ func readChannels(ctx context.Context, devices []probedDevice) map[hidpp.Target]
 		if !linked[kt.target] {
 			continue
 		}
-		cctx, cancel := context.WithTimeout(ctx, channelBudget)
-		ch, err := hidpp.CurrentChannel(cctx, kt.target.VID, kt.target.PID, kt.target.Slot)
+		chCtx, cancel := context.WithTimeout(ctx, channelBudget)
+		ch, err := hidpp.CurrentChannel(chCtx, kt.target.VID, kt.target.PID, kt.target.Slot)
 		cancel()
-		if err == nil {
-			channels[kt.target] = ch
+		if err != nil {
+			slog.Debug("detect: could not read Easy-Switch channel", "target", kt.target.String(), "error", err)
+			continue
 		}
+		channels[kt.target] = ch
 	}
 	return channels
 }
@@ -494,12 +509,8 @@ func renderNotes(w io.Writer, r screen.Report, wiring hostWiring) error {
 			take = "take-screen"
 		}
 		pending("Add these flags for the monitor to move as well:", flags, take)
-		table := screen.TableFor("")
-		if ms := declaredMonitors(r); len(ms) > 0 {
-			table = screen.TableFor(ms[0].Mfg)
-		}
 		note(&b, fmt.Sprintf("Replace %s with this computer's port on the monitor (%s, or a raw value such as 0x1B), or switch the monitor to this host and run detect again.",
-			inputPlaceholder, strings.Join(table.Aliases(), ", ")))
+			inputPlaceholder, pendingScreenAliases(screens)))
 	}
 	if hids := wiring.pendingHIDs(); len(hids) > 0 {
 		var flags []string
@@ -538,6 +549,29 @@ func renderNotes(w io.Writer, r screen.Report, wiring hostWiring) error {
 	return err
 }
 
+// pendingScreenAliases formats the valid port aliases across the pending
+// screens' mapping tables.
+func pendingScreenAliases(screens []screenDecl) string {
+	var tables []*screen.Table
+	for _, d := range screens {
+		t := screen.TableByName(d.table)
+		if t == nil {
+			t = screen.TableFor("")
+		}
+		if !slices.Contains(tables, t) {
+			tables = append(tables, t)
+		}
+	}
+	if len(tables) == 1 {
+		return strings.Join(tables[0].Aliases(), ", ")
+	}
+	parts := make([]string, len(tables))
+	for i, t := range tables {
+		parts[i] = t.Name + ": " + strings.Join(t.Aliases(), ", ")
+	}
+	return strings.Join(parts, "; ")
+}
+
 // comment writes text to b as #-comment lines, opening the first line with
 // first and any continuation lines with next.
 func comment(b *strings.Builder, first, next, text string) {
@@ -571,8 +605,8 @@ func enumerateHIDDevices(ctx context.Context) ([]*hidDevice, error) {
 		}
 		// hid.Enumerate takes no context, but it is an iterator: check per
 		// iteration and return early — the range-over-func defers run.
-		if err := ctx.Err(); err != nil {
-			return nil, err
+		if ctx.Err() != nil {
+			return nil, context.Cause(ctx)
 		}
 		if info.VendorID == 0 {
 			continue
@@ -590,18 +624,13 @@ func enumerateHIDDevices(ctx context.Context) ([]*hidDevice, error) {
 		dev.interfaces = append(dev.interfaces, ifaceUsage{usagePage: info.UsagePage, usage: info.Usage})
 		dev.shadow = dev.shadow || kernelShadow(info.Path)
 	}
-	devices := make([]*hidDevice, 0, len(groups))
-	for _, dev := range groups {
-		devices = append(devices, dev)
-	}
-	slices.SortFunc(devices, func(a, b *hidDevice) int {
+	return slices.SortedFunc(maps.Values(groups), func(a, b *hidDevice) int {
 		return cmp.Or(
 			cmp.Compare(a.key.vid, b.key.vid),
 			cmp.Compare(a.key.pid, b.key.pid),
 			cmp.Compare(a.key.serial, b.key.serial),
 		)
-	})
-	return devices, nil
+	}), nil
 }
 
 // probeStatus is how one device's HID++ scan ended; the zero value is
@@ -620,7 +649,6 @@ const (
 var (
 	errNoAnswer   = errors.New("no answer")
 	errPermission = errors.New("permission denied")
-	errNotHIDPP   = errors.New("no interface carries the HID++ report")
 )
 
 // probedDevice is a hidDevice plus the outcome of its HID++ scan. The
@@ -631,6 +659,15 @@ type probedDevice struct {
 	status probeStatus
 	inv    *hidpp.Inventory
 	err    error
+}
+
+// probedKind returns the HID++ device kind when the scan succeeded, or
+// KindUnknown otherwise.
+func (d probedDevice) probedKind() hidpp.Kind {
+	if d.status != probeOK || d.inv == nil {
+		return hidpp.KindUnknown
+	}
+	return d.inv.Kind
 }
 
 // scanFailure renders a failed scan for display.
@@ -652,10 +689,8 @@ func classifyProbeErr(err error) error {
 		return errPermission
 	case errors.Is(err, context.DeadlineExceeded):
 		return errNoAnswer
-	case errors.Is(err, syscall.EPIPE), errors.Is(err, syscall.EINVAL):
-		// Every interface rejected the report on write: its report
-		// descriptor has no HID++ report, so the device cannot speak HID++.
-		return errNotHIDPP
+	case errors.Is(err, hidpp.ErrNotHIDPP):
+		return hidpp.ErrNotHIDPP
 	default:
 		return err
 	}
@@ -664,45 +699,33 @@ func classifyProbeErr(err error) error {
 // probeAll scans Logitech devices in parallel and returns every device,
 // scanned or not, as a probedDevice. One context bounds the whole batch; each
 // probe joins the context's cause into its error, so a scan killed by the
-// budget is reported as failed rather than silently skipped, and the drain
-// loop never waits on anything but the results channel. The channel is
-// buffered so no sender can block.
-func probeAll(ctx context.Context, devices []*hidDevice) []probedDevice {
+// budget is reported as failed rather than silently skipped.
+func probeAll(ctx context.Context, devices []*hidDevice, probe func(context.Context, uint16, uint16) (*hidpp.Inventory, error)) []probedDevice {
 	ctx, cancel := context.WithTimeout(ctx, probeBudget)
 	defer cancel()
-	type result struct {
-		i   int
-		inv *hidpp.Inventory
-		err error
-	}
 	out := make([]probedDevice, len(devices))
-	ch := make(chan result, len(devices))
-	n := 0
+	var wg sync.WaitGroup
 	for i, dev := range devices {
 		out[i].hidDevice = *dev
 		if !dev.shouldProbe() {
 			continue
 		}
-		n++
-		go func() {
-			inv, err := hidpp.Probe(ctx, dev.key.vid, dev.key.pid)
+		wg.Go(func() {
+			inv, err := probe(ctx, dev.key.vid, dev.key.pid)
 			if err != nil {
 				err = classifyProbeErr(errors.Join(err, context.Cause(ctx)))
 			}
-			ch <- result{i, inv, err}
-		}()
+			switch {
+			case errors.Is(err, hidpp.ErrNotHIDPP):
+				out[i].status = probeNotHIDPP
+			case err != nil:
+				out[i].status, out[i].err = probeFailed, err
+			default:
+				out[i].status, out[i].inv = probeOK, inv
+			}
+		})
 	}
-	for ; n > 0; n-- {
-		r := <-ch
-		switch {
-		case errors.Is(r.err, errNotHIDPP):
-			out[r.i].status = probeNotHIDPP
-		case r.err != nil:
-			out[r.i].status, out[r.i].err = probeFailed, r.err
-		default:
-			out[r.i].status, out[r.i].inv = probeOK, r.inv
-		}
-	}
+	wg.Wait()
 	return out
 }
 
@@ -749,12 +772,12 @@ func (d probedDevice) isTrigger() bool {
 	if d.shadow {
 		return false
 	}
-	return d.hasKeyboard() || (d.status == probeOK && d.inv.Kind == hidpp.KindMouse)
+	return d.hasKeyboard() || d.probedKind() == hidpp.KindMouse
 }
 
 // isReceiver reports whether the probe identified this device as a receiver.
 func (d probedDevice) isReceiver() bool {
-	return d.status == probeOK && d.inv != nil && d.inv.Kind == hidpp.KindReceiver
+	return d.probedKind() == hidpp.KindReceiver
 }
 
 // triggerSlots returns the pairing slots that can carry the gesture: linked
@@ -826,7 +849,7 @@ func renderDevices(w io.Writer, devices []probedDevice, wiring hostWiring) error
 	}
 	nameWidth := 0
 	for _, dev := range devices {
-		nameWidth = max(nameWidth, len(dev.name()))
+		nameWidth = max(nameWidth, utf8.RuneCountInString(dev.name()))
 	}
 	nameWidth = min(nameWidth, nameColMax)
 	legend := triggerMark + "= usable as --trigger and connected"
@@ -943,7 +966,6 @@ func connectLine(triggers []string, w hostWiring) string {
 // #-comments, commands at column 0 — so the block reads like the one
 // `service install` prints and survives a pipe into a file.
 func renderSuggestions(w io.Writer, wiring hostWiring) error {
-	dim := func(s string) string { return Dim(w, s) }
 	kbdTriggers, mouseTriggers := wiring.kbdTriggers, wiring.mouseTriggers
 
 	if len(kbdTriggers) == 0 && len(mouseTriggers) == 0 {
@@ -972,12 +994,12 @@ func renderSuggestions(w io.Writer, wiring hostWiring) error {
 		})
 	}
 	if len(suggestions) == 0 {
-		// No HID++ device to declare: trigger-only suggestion.
+		// No Easy-Switch device to declare: trigger-only suggestion.
 		triggers := slices.Concat(kbdTriggers, mouseTriggers)
 		slices.Sort(triggers)
 		triggers = slices.Compact(triggers)
 		suggestions = append(suggestions, suggestion{
-			"# TAKE OVER ON ATTACH — no HID++ device answered a scan, so only\n# the display follows; the peripherals stay where they are.\n",
+			"# TAKE OVER ON ATTACH — no Easy-Switch device answered a scan, so only\n# the display follows; the peripherals stay where they are.\n",
 			connectLine(triggers, wiring),
 		})
 	}
@@ -988,7 +1010,7 @@ func renderSuggestions(w io.Writer, wiring hostWiring) error {
 				return err
 			}
 		}
-		if _, err := io.WriteString(w, dim(sg.comment)); err != nil {
+		if _, err := io.WriteString(w, Dim(w, sg.comment)); err != nil {
 			return err
 		}
 		if _, err := fmt.Fprintln(w, sg.cmd); err != nil {
@@ -1022,12 +1044,7 @@ const (
 )
 
 func (d *hidDevice) hasKeyboard() bool {
-	for _, u := range d.interfaces {
-		if u.usagePage == usagePageGenericDesktop && u.usage == usageKeyboard {
-			return true
-		}
-	}
-	return false
+	return slices.Contains(d.interfaces, ifaceUsage{usagePageGenericDesktop, usageKeyboard})
 }
 
 // shouldProbe reports whether the device is worth probing for HID++: only

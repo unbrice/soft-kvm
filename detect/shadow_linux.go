@@ -2,12 +2,14 @@
 //
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-// shadow_linux.go: kernelShadow for Linux. The logitech-djreceiver driver
-// creates one virtual hidraw node per receiver-paired peripheral, nested under
-// the receiver's HID device in sysfs. Those shadow nodes accept HID++ writes
-// but never relay replies back to userspace, and they persist for the lifetime
-// of the pairing rather than the radio link; paired devices are reached
-// through the receiver's pairing slots instead.
+// shadow_linux.go: kernelShadow detection for Linux hid-logitech-dj shadows.
+//
+// The logitech-djreceiver driver creates one virtual hidraw node per
+// receiver-paired peripheral, nested under the receiver's HID device in sysfs.
+// Those shadow nodes accept HID++ writes but never relay replies back to
+// userspace, and they persist for the lifetime of the pairing rather than the
+// radio link; paired devices are reached through the receiver's pairing slots
+// instead.
 
 package detect
 
@@ -30,5 +32,5 @@ func kernelShadow(path string) bool {
 	if err != nil {
 		return false
 	}
-	return len(hidDeviceComponent.FindAllString(real, -1)) >= 2
+	return len(hidDeviceComponent.FindAllStringIndex(real, 2)) >= 2
 }

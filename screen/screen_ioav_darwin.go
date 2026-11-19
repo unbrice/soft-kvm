@@ -2,8 +2,7 @@
 //
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-// screen_ioav_darwin.go: Apple Silicon DDC/CI over IOKit's private IOAVService
-// I²C interface, bound dynamically via purego to keep the binary cgo-free.
+// screen_ioav_darwin.go: Apple Silicon DDC/CI over IOAVService via purego.
 
 package screen
 
@@ -140,7 +139,9 @@ func registryString(entry uint32, key uintptr) string {
 		return ""
 	}
 	buf := make([]byte, 64)
-	cfStringGetCString(v, &buf[0], len(buf), cfStringEncodingUTF8)
+	if cfStringGetCString(v, &buf[0], len(buf), cfStringEncodingUTF8) == 0 {
+		return ""
+	}
 	s, _, _ := strings.Cut(string(buf), "\x00")
 	return s
 }
@@ -148,11 +149,15 @@ func registryString(entry uint32, key uintptr) string {
 func (s avService) close() { cfRelease(uintptr(s)) }
 
 // write sends msg from src twice, spaced by ioavWriteDelay. One send that goes
-// through is enough.
+// through is enough, so cancellation during a follow-up delay after a
+// successful send still returns nil.
 func (s avService) write(ctx context.Context, src uint8, msg []byte) error {
 	sent, r := false, int32(0)
 	for range ioavWriteAttempts {
 		if err := sleep(ctx, ioavWriteDelay); err != nil {
+			if sent {
+				return nil
+			}
 			return err
 		}
 		if r = ioAVServiceWriteI2C(uintptr(s), ddcAddr, uint32(src), &msg[0], uint32(len(msg))); r == 0 {
@@ -220,16 +225,4 @@ func (s avService) exchange(ctx context.Context, vcp uint8) (uint16, error) {
 		return 0, errors.Join(errNoReply, err)
 	}
 	return parseVCPReply(reply, vcp)
-}
-
-// sleep waits d unless ctx ends first.
-func sleep(ctx context.Context, d time.Duration) error {
-	t := time.NewTimer(d)
-	defer t.Stop()
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-t.C:
-		return nil
-	}
 }

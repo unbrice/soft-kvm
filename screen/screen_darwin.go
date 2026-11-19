@@ -2,8 +2,7 @@
 //
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-// screen_darwin.go: in-process macOS DDC/CI screen backend over IOAVService,
-// targeting external monitors by EDID name.
+// screen_darwin.go: macOS DDC/CI screen backend over IOAVService.
 
 package screen
 
@@ -68,10 +67,11 @@ func monitorNames(ms []monitor) []string {
 }
 
 // DisplayNames lists the external monitors IOAVService reaches by EDID name
-// ("" where the EDID could not be read), excluding Apple displays. The macOS
-// guard calls this to check whether the shared monitor is attached: it does an
-// IORegistry walk and one EDID read per display with no DDC/CI traffic, taking
-// milliseconds instead of invoking system_profiler.
+// ("" where the EDID could not be read or carries no product name), excluding
+// Apple displays. The macOS guard calls this to check whether the shared
+// monitor is attached: it does an IORegistry walk and one EDID read per
+// display with no DDC/CI traffic, taking milliseconds instead of invoking
+// system_profiler.
 func DisplayNames() ([]string, error) {
 	ms, err := monitors()
 	if err != nil {
@@ -114,7 +114,8 @@ func (w Write) Do(ctx context.Context, _ Runner, name string) error {
 
 // Probe reports which external monitors IOAVService reaches and the input
 // each is on — this host's own port, since a monitor answers for the active
-// input only.
+// input only. Monitors whose EDID cannot be read, does not parse, or carries
+// no product name are omitted from Displays.
 func Probe(ctx context.Context, _ Runner) Report {
 	r := Report{Backend: backend}
 	ms, err := monitors()
@@ -131,6 +132,14 @@ func Probe(ctx context.Context, _ Runner) Report {
 	for _, m := range ms {
 		if m.edidErr != nil {
 			unnamed = append(unnamed, m.edidErr)
+			continue
+		}
+		if m.Model == "" {
+			if m.Mfg != "" {
+				unnamed = append(unnamed, fmt.Errorf("EDID (%s) has no product name", m.Mfg))
+			} else {
+				unnamed = append(unnamed, errors.New("EDID has no product name"))
+			}
 			continue
 		}
 		d := m.Display

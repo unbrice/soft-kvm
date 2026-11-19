@@ -2,8 +2,7 @@
 //
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-// detect_hidpp.go: the receiver-link trigger detector and the --trigger parser
-// that routes each declared trigger name to the appropriate watcher.
+// detect_hidpp.go: receiver-link trigger detector and --trigger routing.
 //
 // A device paired through a plugged-in Logitech receiver never produces a HID
 // attach/detach event on Linux when switched with Easy-Switch: hid-logitech-dj
@@ -18,6 +17,7 @@ package detect
 import (
 	"context"
 	"fmt"
+	"iter"
 	"log/slog"
 	"slices"
 	"strings"
@@ -38,7 +38,7 @@ type trigger struct {
 // --declare-hid declared: an address is spelled once, in its declaration.
 func parseTriggers(list string, named map[string]hidpp.Target) ([]trigger, error) {
 	var out []trigger
-	for _, s := range strings.Split(list, ",") {
+	for s := range strings.SplitSeq(list, ",") {
 		s = strings.TrimSpace(s)
 		if s == "" {
 			return nil, fmt.Errorf("empty --trigger entry")
@@ -48,9 +48,6 @@ func parseTriggers(list string, named map[string]hidpp.Target) ([]trigger, error
 			return nil, fmt.Errorf("--trigger %q: no --declare-hid has that name", s)
 		}
 		out = append(out, trigger{vidpid: vidpid{t.VID, t.PID}, slot: t.Slot})
-	}
-	if len(out) == 0 {
-		return nil, fmt.Errorf("empty --trigger list")
 	}
 	return out, nil
 }
@@ -100,7 +97,6 @@ func NewDetector(list string, named map[string]hidpp.Target) (*Detector, error) 
 // receiver watcher) to Detector's fan-in.
 type sourceReport struct {
 	source  int
-	initial bool
 	edge    bool
 	present bool
 }
@@ -115,7 +111,6 @@ type fanIn struct {
 	seen    []bool // per-source initial snapshot received
 	present []bool // per-source latest presence state
 	ready   bool   // true once all sources have reported their initial snapshot
-	hadEdge bool   // true if any source reported an attach edge before ready
 }
 
 func newFanIn(n int) *fanIn {
@@ -126,36 +121,27 @@ func newFanIn(n int) *fanIn {
 }
 
 func (f *fanIn) update(r sourceReport) (emit bool, attached bool) {
+	wasPresent := f.anyPresent()
 	f.seen[r.source] = true
 	f.present[r.source] = r.present
 	if !f.ready {
-		if r.edge {
-			f.hadEdge = true
-		}
-		for _, s := range f.seen {
-			if !s {
-				return false, false
-			}
+		if slices.Contains(f.seen, false) {
+			return false, false
 		}
 		f.ready = true
-		return true, f.anyPresent() || f.hadEdge
+		return true, f.anyPresent()
 	}
 	if r.edge {
 		return true, true
 	}
-	if !f.anyPresent() {
+	if wasPresent && !f.anyPresent() {
 		return true, false
 	}
 	return false, false
 }
 
 func (f *fanIn) anyPresent() bool {
-	for _, p := range f.present {
-		if p {
-			return true
-		}
-	}
-	return false
+	return slices.Contains(f.present, true)
 }
 
 // Run starts every configured source and blocks until ctx is cancelled or a
@@ -221,64 +207,71 @@ func (d *Detector) Run(ctx context.Context, attach chan<- bool) error {
 	return nil
 }
 
+type openSlotsFunc func(ctx context.Context, vid, pid uint16, slots []uint8) (initial []uint8, events iter.Seq2[hidpp.LinkEvent, error], cleanup func() error, err error)
+
 // watchReceiver reports the startup link state of the watched slots on this
 // receiver, each subsequent link-established edge, and transitions where all
 // watched slots on the receiver have lost the link.
 func watchReceiver(ctx context.Context, id int, r receiverTarget, reports chan<- sourceReport) error {
-	reported := false
-	defer func() {
-		if !reported {
-			reports <- sourceReport{source: id, initial: true}
-		}
-	}()
-
-	// A slot already linked at startup counts as one attach edge, matching
-	// the HID detector's snapshot rule. All watched slots are probed so linked
-	// tracks the full set before WatchLinks begins.
-	linked := make(map[uint8]bool, len(r.slots))
-	for _, slot := range r.slots {
-		online, err := hidpp.SlotOnline(ctx, r.vid, r.pid, slot)
+	return watchReceiverWith(ctx, id, r, reports, func(ctx context.Context, vid, pid uint16, slots []uint8) ([]uint8, iter.Seq2[hidpp.LinkEvent, error], func() error, error) {
+		w, initial, err := hidpp.OpenSlots(ctx, vid, pid, slots)
 		if err != nil {
-			return fmt.Errorf("receiver %04x:%04x slot %d: %w", r.vid, r.pid, slot, err)
+			return nil, nil, nil, err
 		}
-		if online {
-			slog.Info("receiver slot linked at startup",
-				"receiver", fmt.Sprintf("%04x:%04x", r.vid, r.pid), "slot", slot)
-			linked[slot] = true
-		}
-	}
-	reported = true
-	reports <- sourceReport{source: id, initial: true, edge: len(linked) > 0, present: len(linked) > 0}
-
-	events := make(chan hidpp.LinkEvent)
-	g, gctx := errgroup.WithContext(ctx)
-	g.Go(func() error { return hidpp.WatchLinks(gctx, r.vid, r.pid, events) })
-	g.Go(func() error {
-		for {
-			select {
-			case <-gctx.Done():
-				return nil
-			case ev := <-events:
-				if !slices.Contains(r.slots, ev.Slot) {
-					continue
-				}
-				if ev.Established {
-					linked[ev.Slot] = true
-					slog.Info("receiver slot took the link",
-						"receiver", fmt.Sprintf("%04x:%04x", r.vid, r.pid), "slot", ev.Slot)
-					reports <- sourceReport{source: id, edge: true, present: true}
-					continue
-				}
-				wasPresent := len(linked) > 0
-				delete(linked, ev.Slot)
-				if wasPresent && len(linked) == 0 {
-					reports <- sourceReport{source: id, present: false}
-				}
-			}
-		}
+		return initial, w.Events(ctx), w.Close, nil
 	})
-	if err := g.Wait(); err != nil && ctx.Err() == nil {
+}
+
+func watchReceiverWith(ctx context.Context, id int, r receiverTarget, reports chan<- sourceReport, open openSlotsFunc) error {
+	// OpenSlots probes all watched slots and streams 0x41 link notifications
+	// on one continuous receiver handle so link changes occurring during the
+	// initial probes are folded into initial without a TOCTOU gap. A slot
+	// already linked at startup counts as one attach edge, matching the HID
+	// detector's snapshot rule.
+	initial, events, cleanup, err := open(ctx, r.vid, r.pid, r.slots)
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil
+		}
 		return err
+	}
+	if cleanup != nil {
+		defer func() { _ = cleanup() }()
+	}
+
+	linked := make(map[uint8]struct{}, len(r.slots))
+	for _, slot := range initial {
+		if !slices.Contains(r.slots, slot) {
+			continue
+		}
+		slog.Info("receiver slot linked at startup",
+			"receiver", fmt.Sprintf("%04x:%04x", r.vid, r.pid), "slot", slot)
+		linked[slot] = struct{}{}
+	}
+	reports <- sourceReport{source: id, present: len(linked) > 0}
+
+	for ev, err := range events {
+		if err != nil {
+			if ctx.Err() != nil {
+				return nil
+			}
+			return err
+		}
+		if !slices.Contains(r.slots, ev.Slot) {
+			continue
+		}
+		if ev.Established {
+			linked[ev.Slot] = struct{}{}
+			slog.Info("receiver slot took the link",
+				"receiver", fmt.Sprintf("%04x:%04x", r.vid, r.pid), "slot", ev.Slot)
+			reports <- sourceReport{source: id, edge: true, present: true}
+			continue
+		}
+		wasPresent := len(linked) > 0
+		delete(linked, ev.Slot)
+		if wasPresent && len(linked) == 0 {
+			reports <- sourceReport{source: id, present: false}
+		}
 	}
 	return nil
 }

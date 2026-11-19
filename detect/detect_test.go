@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-// Tests for detect.go rendering and suggestion logic.
+// detect_test.go: unit tests for HID probing, wiring, and rendering.
 
 package detect
 
@@ -19,6 +19,52 @@ import (
 	"github.com/unbrice/soft-kvm/hidpp"
 	"github.com/unbrice/soft-kvm/screen"
 )
+
+var (
+	kbdUsage   = ifaceUsage{0x01, 0x06}
+	mouseUsage = ifaceUsage{0x01, 0x02}
+	rawUsage   = ifaceUsage{0xFF00, 0x01}
+)
+
+func unprobedHID(vid, pid uint16, mfr, product string, ifaces ...ifaceUsage) probedDevice {
+	return probedDevice{hidDevice: hidDevice{
+		key:        deviceKey{vid: vid, pid: pid},
+		mfr:        mfr,
+		product:    product,
+		interfaces: ifaces,
+	}}
+}
+
+func renderDevicesText(t *testing.T, devices []probedDevice, w hostWiring) string {
+	t.Helper()
+	var buf bytes.Buffer
+	if err := renderDevices(&buf, devices, w); err != nil {
+		t.Fatalf("renderDevices: %v", err)
+	}
+	return buf.String()
+}
+
+func renderSuggestionsText(t *testing.T, w hostWiring) string {
+	t.Helper()
+	var buf bytes.Buffer
+	if err := renderSuggestions(&buf, w); err != nil {
+		t.Fatalf("renderSuggestions: %v", err)
+	}
+	return buf.String()
+}
+
+func renderNotesText(t *testing.T, r screen.Report, w hostWiring) string {
+	t.Helper()
+	var buf bytes.Buffer
+	if err := renderNotes(&buf, r, w); err != nil {
+		t.Fatalf("renderNotes: %v", err)
+	}
+	return buf.String()
+}
+
+func unwrapNotes(s string) string {
+	return strings.ReplaceAll(s, "\n# ", " ")
+}
 
 func TestUsageName(t *testing.T) {
 	cases := []struct {
@@ -76,7 +122,7 @@ func TestRenderDevices(t *testing.T) {
 				key:        deviceKey{vid: 0x046d, pid: 0xc548},
 				mfr:        "Logitech",
 				product:    "USB Receiver",
-				interfaces: []ifaceUsage{{0x01, 0x06}, {0x01, 0x02}, {0xFF00, 0x01}},
+				interfaces: []ifaceUsage{kbdUsage, mouseUsage, rawUsage},
 			},
 			status: probeOK,
 			inv: &hidpp.Inventory{
@@ -92,17 +138,13 @@ func TestRenderDevices(t *testing.T) {
 				key:        deviceKey{vid: 0x046d, pid: 0xb023},
 				mfr:        "Logitech",
 				product:    "MX Master 3",
-				interfaces: []ifaceUsage{{0x01, 0x02}, {0xFF00, 0x01}},
+				interfaces: []ifaceUsage{mouseUsage, rawUsage},
 			},
 			status: probeFailed,
 			err:    errPermission,
 		},
 	}
-	var buf bytes.Buffer
-	if err := renderDevices(&buf, devices, hostWiring{}); err != nil {
-		t.Fatalf("renderDevices: %v", err)
-	}
-	out := buf.String()
+	out := renderDevicesText(t, devices, hostWiring{})
 	if !strings.Contains(out, "046d:c548") {
 		t.Error("missing receiver")
 	}
@@ -144,23 +186,10 @@ func TestRenderDevices(t *testing.T) {
 func TestRenderDevicesProbeOKWithoutVendor(t *testing.T) {
 	// A Bluetooth HID++ mouse may flatten the vendor collection into the
 	// primary mouse node; a successful probe should still show the HID++ marker.
-	devices := []probedDevice{
-		{
-			hidDevice: hidDevice{
-				key:        deviceKey{vid: 0x046d, pid: 0xb036},
-				mfr:        "Logitech",
-				product:    "Pebble M350s",
-				interfaces: []ifaceUsage{{0x01, 0x02}},
-			},
-			status: probeOK,
-			inv:    &hidpp.Inventory{Kind: hidpp.KindMouse},
-		},
-	}
-	var buf bytes.Buffer
-	if err := renderDevices(&buf, devices, hostWiring{}); err != nil {
-		t.Fatalf("renderDevices: %v", err)
-	}
-	if out := buf.String(); !strings.Contains(out, "mouse, HID++") {
+	mouse := unprobedHID(0x046d, 0xb036, "Logitech", "Pebble M350s", mouseUsage)
+	mouse.status = probeOK
+	mouse.inv = &hidpp.Inventory{Kind: hidpp.KindMouse}
+	if out := renderDevicesText(t, []probedDevice{mouse}, hostWiring{}); !strings.Contains(out, "mouse, HID++") {
 		t.Errorf("missing HID++ marker for probeOK device without vendor interface:\n%s", out)
 	}
 }
@@ -173,30 +202,11 @@ func noScreenWiring(devices ...probedDevice) hostWiring {
 
 func TestRenderSuggestions(t *testing.T) {
 	devices := []probedDevice{
-		{hidDevice: hidDevice{
-			key:        deviceKey{vid: 0x046d, pid: 0xc548},
-			mfr:        "Logitech",
-			product:    "USB Receiver",
-			interfaces: []ifaceUsage{{0x01, 0x06}},
-		}},
-		{hidDevice: hidDevice{
-			key:        deviceKey{vid: 0x046d, pid: 0xb35b},
-			mfr:        "Logitech",
-			product:    "MX Keys",
-			interfaces: []ifaceUsage{{0x01, 0x06}},
-		}},
-		{hidDevice: hidDevice{
-			key:        deviceKey{vid: 0x1532, pid: 0x0285},
-			mfr:        "Razer",
-			product:    "DeathAdder V2",
-			interfaces: []ifaceUsage{{0x01, 0x02}},
-		}},
+		unprobedHID(0x046d, 0xc548, "Logitech", "USB Receiver", kbdUsage),
+		unprobedHID(0x046d, 0xb35b, "Logitech", "MX Keys", kbdUsage),
+		unprobedHID(0x1532, 0x0285, "Razer", "DeathAdder V2", mouseUsage),
 	}
-	var buf bytes.Buffer
-	if err := renderSuggestions(&buf, noScreenWiring(devices...)); err != nil {
-		t.Fatalf("renderSuggestions: %v", err)
-	}
-	out := buf.String()
+	out := renderSuggestionsText(t, noScreenWiring(devices...))
 	// The command runs as printed: the screen, still a placeholder, is left
 	// to the notes. A trigger is a name, so each one is declared, with no
 	// channel: these are watched, never taken.
@@ -217,19 +227,9 @@ func TestRenderSuggestions(t *testing.T) {
 }
 
 func TestRenderSuggestionsFiltersVIDZero(t *testing.T) {
-	internal := probedDevice{hidDevice: hidDevice{
-		key:        deviceKey{vid: 0, pid: 0},
-		interfaces: []ifaceUsage{{0x01, 0x06}},
-	}}
-	external := probedDevice{hidDevice: hidDevice{
-		key:        deviceKey{vid: 0x046d, pid: 0xb359},
-		interfaces: []ifaceUsage{{0x01, 0x06}},
-	}}
-	var buf bytes.Buffer
-	if err := renderSuggestions(&buf, noScreenWiring(internal, external)); err != nil {
-		t.Fatalf("renderSuggestions: %v", err)
-	}
-	out := buf.String()
+	internal := unprobedHID(0, 0, "", "", kbdUsage)
+	external := unprobedHID(0x046d, 0xb359, "", "", kbdUsage)
+	out := renderSuggestionsText(t, noScreenWiring(internal, external))
 	if strings.Contains(out, "0000:0000") {
 		t.Errorf("expected internal device 0000:0000 to be filtered from suggestions:\n%s", out)
 	}
@@ -264,39 +264,44 @@ func probedDirect(pid uint16, kind hidpp.Kind) probedDevice {
 			interfaces: []ifaceUsage{usage, {0xFF43, 0x02}},
 		},
 		status: probeOK,
-		inv:    &hidpp.Inventory{Kind: kind},
+		inv:    &hidpp.Inventory{Kind: kind, ChangeHost: hidpp.ChangeHostSupported},
 	}
 }
 
 func TestBuildWiringDevices(t *testing.T) {
 	slot := func(vid, pid uint16, s uint8) hidpp.Target { return hidpp.Target{VID: vid, PID: pid, Slot: s} }
 	receiver := probedReceiver(0xc548,
-		hidpp.PairedDevice{Index: 1, Kind: hidpp.KindKeyboard, Name: "ERGO K860", Online: true},
+		hidpp.PairedDevice{Index: 1, Kind: hidpp.KindKeyboard, Name: "ERGO K860", Online: true, ChangeHost: hidpp.ChangeHostSupported},
 		hidpp.PairedDevice{Index: 2, Kind: hidpp.KindMouse, Name: "MX Master 3S"},
-		hidpp.PairedDevice{Index: 3, Kind: hidpp.KindMouse, Online: true},
+		hidpp.PairedDevice{Index: 3, Kind: hidpp.KindMouse, Online: true, ChangeHost: hidpp.ChangeHostUnknown}, // timed-out query stays Easy-Switch
 		hidpp.PairedDevice{Index: 4, Kind: hidpp.KindUnknown, Name: "Presenter"},
+		hidpp.PairedDevice{Index: 5, Kind: hidpp.KindMouse, Name: "M330", Online: true, ChangeHost: hidpp.ChangeHostUnsupported}, // single-host
 	)
 	direct := probedDirect(0xb034, hidpp.KindMouse)
+	direct.interfaces = append(direct.interfaces, ifaceUsage{0x01, 0x06}) // shortcut keys must not make a mouse a keyboard trigger
+	singleHost := probedDirect(0xc339, hidpp.KindKeyboard)
+	singleHost.product, singleHost.inv.ChangeHost = "G Pro", hidpp.ChangeHostUnsupported
 	shadow := probedDirect(0x4088, hidpp.KindKeyboard)
 	shadow.shadow = true
-	other := probedDirect(0xb35b, hidpp.KindKeyboard)
-	other.key.vid = 0x1532
-	unprobed := probedDevice{hidDevice: hidDevice{key: deviceKey{vid: 0x046d, pid: 0xb35b}, interfaces: []ifaceUsage{{0x01, 0x06}}}}
+	other := unprobedHID(0x1532, 0x0285, "Razer", "DeathAdder V2", mouseUsage)
+	unprobed := unprobedHID(0x046d, 0xb35b, "", "", kbdUsage)
 
 	channels := map[hidpp.Target]uint8{slot(0x046d, 0xc548, 1): 2, slot(0x046d, 0xc548, 3): 3, {VID: 0x046d, PID: 0xb034}: 1}
-	w := buildWiring([]probedDevice{receiver, direct, shadow, unprobed}, screen.Report{}, channels)
+	w := buildWiring([]probedDevice{receiver, direct, singleHost, shadow, other, unprobed}, screen.Report{}, channels)
 
 	want := []hidDecl{
 		// Sorted by address. A receiver is declared per slot, linked or not;
 		// the channel is known only where the device is linked to this host.
 		// A device is named after its model, after its kind when it has none,
 		// and the second of a model, by address, is numbered, both of the
-		// pair flagged. A trigger no scan answered is declared to be watched.
+		// pair flagged. Single-host and unprobed triggers are watched only.
 		{name: "mx-master-3s", target: hidpp.Target{VID: 0x046d, PID: 0xb034}, channel: 1, easySwitch: true, twin: true},
 		{name: "keyboard", target: hidpp.Target{VID: 0x046d, PID: 0xb35b}, watched: true},
+		{name: "g-pro", target: hidpp.Target{VID: 0x046d, PID: 0xc339}, watched: true},
 		{name: "ergo-k860", target: slot(0x046d, 0xc548, 1), channel: 2, easySwitch: true},
 		{name: "mx-master-3s-2", target: slot(0x046d, 0xc548, 2), easySwitch: true, twin: true},
 		{name: "mouse", target: slot(0x046d, 0xc548, 3), channel: 3, easySwitch: true},
+		{name: "m330", target: slot(0x046d, 0xc548, 5), watched: true},
 	}
 	if !slices.Equal(w.hids, want) {
 		t.Fatalf("hids = %+v\nwant   %+v", w.hids, want)
@@ -304,9 +309,11 @@ func TestBuildWiringDevices(t *testing.T) {
 	wantWords := [][]string{
 		{"mx-master-3s", "046d:b034", "host=1"},
 		{"keyboard", "046d:b35b"},
+		{"g-pro", "046d:c339"},
 		{"ergo-k860", "046d:c548:1", "host=2"},
 		{"mx-master-3s-2", "046d:c548:2", "host=N"},
 		{"mouse", "046d:c548:3", "host=3"},
+		{"m330", "046d:c548:5"},
 	}
 	for i, d := range w.hids {
 		if !slices.Equal(d.words(), wantWords[i]) {
@@ -316,10 +323,10 @@ func TestBuildWiringDevices(t *testing.T) {
 	if got := w.pendingHIDs(); len(got) != 1 || got[0].name != "mx-master-3s-2" {
 		t.Errorf("pending = %+v, want only the device not linked here", got)
 	}
-	if want := []string{"ergo-k860", "keyboard"}; !slices.Equal(w.kbdTriggers, want) {
+	if want := []string{"ergo-k860", "g-pro", "keyboard"}; !slices.Equal(w.kbdTriggers, want) {
 		t.Errorf("kbdTriggers = %q, want %q", w.kbdTriggers, want)
 	}
-	if want := []string{"mouse", "mx-master-3s"}; !slices.Equal(w.mouseTriggers, want) {
+	if want := []string{"m330", "mouse", "mx-master-3s"}; !slices.Equal(w.mouseTriggers, want) {
 		t.Errorf("mouseTriggers = %q, want %q", w.mouseTriggers, want)
 	}
 }
@@ -349,8 +356,17 @@ func TestDeclarationsParse(t *testing.T) {
 		{Mfg: "GSM", Model: `LG "HDR" WQHD`, Input: 0x0F, InputOK: true},
 		{Mfg: "DEL", Model: "DELL U2720Q"},
 	}}
-	receiver := probedReceiver(0xc548, hidpp.PairedDevice{Index: 2, Kind: hidpp.KindMouse, Online: true})
-	w := buildWiring([]probedDevice{receiver}, r, map[hidpp.Target]uint8{{VID: 0x046d, PID: 0xc548, Slot: 2}: 1})
+	receiver := probedReceiver(0xc548, hidpp.PairedDevice{Index: 2, Kind: hidpp.KindMouse, Online: true, ChangeHost: hidpp.ChangeHostSupported})
+	// Max-length twin names with a dash at the truncation boundary must stay
+	// valid and distinct after appending -2.
+	long1, long2 := probedDirect(0xb001, hidpp.KindMouse), probedDirect(0xb002, hidpp.KindMouse)
+	long1.product = strings.Repeat("b", hidpp.MaxNameLen-3) + "-xy"
+	long2.product = long1.product
+	w := buildWiring([]probedDevice{receiver, long1, long2}, r, map[hidpp.Target]uint8{
+		{VID: 0x046d, PID: 0xc548, Slot: 2}: 1,
+		{VID: 0x046d, PID: 0xb001}:          1,
+		{VID: 0x046d, PID: 0xb002}:          2,
+	})
 	for _, d := range w.screens {
 		words := d.words()
 		// connect splits the value with the same word grammar; check the
@@ -363,10 +379,15 @@ func TestDeclarationsParse(t *testing.T) {
 		got.Name != `LG "HDR" WQHD` || got.Write.String() != "F4:50=D0" {
 		t.Errorf("first screen = %+v, %v; want the LG on dp1 through its table", got, err)
 	}
+	seen := map[string]bool{}
 	for _, d := range w.hids {
 		if _, err := hidpp.ParseDeclaration(d.words()); err != nil {
 			t.Errorf("hid %+v: %v", d, err)
 		}
+		if seen[d.name] || strings.Contains(d.name, "--") {
+			t.Errorf("bad twin name %q", d.name)
+		}
+		seen[d.name] = true
 	}
 }
 
@@ -411,11 +432,7 @@ func TestRenderSuggestionsDeclarations(t *testing.T) {
 	w := buildWiring([]probedDevice{keyboard, mouse}, r, map[hidpp.Target]uint8{
 		{VID: 0x046d, PID: 0xb35b}: 1, {VID: 0x046d, PID: 0xb034}: 2,
 	})
-	var buf bytes.Buffer
-	if err := renderSuggestions(&buf, w); err != nil {
-		t.Fatalf("renderSuggestions: %v", err)
-	}
-	out := buf.String()
+	out := renderSuggestionsText(t, w)
 
 	// Both gestures are suggested, each trigger by the name the command
 	// declares it under, and both carry the same declarations.
@@ -466,47 +483,34 @@ func assertTranscript(t *testing.T, out string) {
 func TestRenderSuggestionsPlaceholders(t *testing.T) {
 	// A receiver slot the other host holds, and a monitor this host is not on:
 	// neither the channel nor the port can be read here.
-	receiver := probedReceiver(0xc548, hidpp.PairedDevice{Index: 1, Kind: hidpp.KindKeyboard, Name: "MX Keys", Online: true},
+	receiver := probedReceiver(0xc548,
+		hidpp.PairedDevice{Index: 1, Kind: hidpp.KindKeyboard, Name: "MX Keys", Online: true, ChangeHost: hidpp.ChangeHostSupported},
 		hidpp.PairedDevice{Index: 2, Kind: hidpp.KindMouse, Name: "LIFT"})
 	r := screen.Report{Backend: "ddcutil", Displays: []screen.Display{{Mfg: "DEL", Model: "DELL U2720Q"}}}
 	w := buildWiring([]probedDevice{receiver}, r, map[hidpp.Target]uint8{{VID: 0x046d, PID: 0xc548, Slot: 1}: 1})
-	var buf bytes.Buffer
-	if err := renderSuggestions(&buf, w); err != nil {
-		t.Fatalf("renderSuggestions: %v", err)
-	}
-	if err := renderNotes(&buf, r, w); err != nil {
-		t.Fatalf("renderNotes: %v", err)
-	}
-	out := buf.String()
+	out := renderSuggestionsText(t, w) + renderNotesText(t, r, w)
+	unwrapped := unwrapNotes(out)
 	for _, want := range []string{
 		// The command holds what is complete and runs as printed.
 		"soft-kvm connect --trigger mx-keys \\\n" +
 			"  --declare-hid 'mx-keys 046d:c548:1 host=1' \\\n" +
 			"  -A take-hid\n",
-		// The rest is a comment to complete, with the take it needs.
-		"\n# ⚠️ Add these flags for the monitor to move as well:\n" +
-			"#   --declare-screen '\"DELL U2720Q\" DP1_HDMI_ETC'\n" +
+		// Pending declarations live in comments, carrying a take only when the
+		// command does not already have one of that kind.
+		"#   --declare-screen '\"DELL U2720Q\" DP1_HDMI_ETC'\n" +
 			"#   -A take-screen\n",
-		"\n# ⚠️ Add flags for the following devices if you want them to move as well:\n" +
-			"#   --declare-hid 'lift 046d:c548:2 host=N'\n" +
-			"# Replace host=N",
-		"# Replace DP1_HDMI_ETC with this computer's port on the monitor (dp1, dp2,\n" +
-			"# hdmi1, hdmi2, usbc1, or a raw value such as 0x1B), or switch the monitor\n" +
-			"# to this host and run detect again.\n",
-		"# Replace host=N with this computer's number on the device, or switch the\n" +
-			"# device to this host and run detect again.\n",
-		"\n# Device names must be the same on every host.\n",
+		"#   --declare-hid 'lift 046d:c548:2 host=N'\n",
+		"Replace DP1_HDMI_ETC",
+		"(dp1, dp2, hdmi1, hdmi2, usbc1,",
+		"Replace host=N",
+		"Device names must be the same on every host.",
 	} {
-		if !strings.Contains(out, want) {
+		if !strings.Contains(out, want) && !strings.Contains(unwrapped, want) {
 			t.Errorf("missing %q in:\n%s", want, out)
 		}
 	}
-	// Another host's detect prints that host's port and channel: never send
-	// the user there.
-	for _, bad := range []string{"from there", "host the device is on"} {
-		if strings.Contains(out, bad) {
-			t.Errorf("note points at another host (%q):\n%s", bad, out)
-		}
+	if strings.Contains(out, "#   -A take-hid") {
+		t.Errorf("pending HID note repeated -A take-hid already in the command:\n%s", out)
 	}
 	assertTranscript(t, out)
 }
@@ -515,8 +519,8 @@ func TestRenderTwins(t *testing.T) {
 	// Two mice of one model: numbered by address here, in an order another
 	// host need not share. The notes and the list both say to check them.
 	receiver := probedReceiver(0xc548,
-		hidpp.PairedDevice{Index: 1, Kind: hidpp.KindKeyboard, Name: "MX Keys", Online: true},
-		hidpp.PairedDevice{Index: 2, Kind: hidpp.KindMouse, Name: "MX Master 3S", Online: true},
+		hidpp.PairedDevice{Index: 1, Kind: hidpp.KindKeyboard, Name: "MX Keys", Online: true, ChangeHost: hidpp.ChangeHostSupported},
+		hidpp.PairedDevice{Index: 2, Kind: hidpp.KindMouse, Name: "MX Master 3S", Online: true, ChangeHost: hidpp.ChangeHostSupported},
 		hidpp.PairedDevice{Index: 3, Kind: hidpp.KindMouse, Name: "MX Master 3S"})
 	devices := []probedDevice{receiver}
 	channels := map[hidpp.Target]uint8{{VID: 0x046d, PID: 0xc548, Slot: 1}: 1}
@@ -524,27 +528,22 @@ func TestRenderTwins(t *testing.T) {
 	if want := []string{"mx-master-3s", "mx-master-3s-2"}; !slices.Equal(w.twins(), want) {
 		t.Fatalf("twins = %q, want %q", w.twins(), want)
 	}
-	var buf bytes.Buffer
-	if err := renderNotes(&buf, screen.Report{}, w); err != nil {
-		t.Fatalf("renderNotes: %v", err)
-	}
-	want := "\n# " + twinMark + "Device names must be the same on every host.\n" +
-		"# Check that mx-master-3s and mx-master-3s-2 name the same devices on\n" +
-		"# every host: detect numbers devices of one model by address, and another\n" +
-		"# host may order them differently.\n" +
-		"# " + warnSign + "A name that means a different device there makes take-hid move the\n" +
-		"#    wrong one.\n"
-	if !strings.Contains(buf.String(), want) {
-		t.Errorf("missing %q in:\n%s", want, buf.String())
-	}
-	buf.Reset()
-	if err := renderDevices(&buf, devices, w); err != nil {
-		t.Fatalf("renderDevices: %v", err)
-	}
-	out := buf.String()
+	notes := renderNotesText(t, screen.Report{}, w)
+	unwrapped := unwrapNotes(notes)
 	for _, want := range []string{
-		"Devices seen (" + triggerMark + "= usable as --trigger and connected, " + twinMark + "= same model as\n" +
-			"another device: check its name on every host):\n",
+		"# " + twinMark + "Device names must be the same on every host.",
+		"mx-master-3s and mx-master-3s-2",
+		"# " + warnSign,
+	} {
+		if !strings.Contains(notes, want) && !strings.Contains(unwrapped, want) {
+			t.Errorf("missing %q in:\n%s", want, notes)
+		}
+	}
+	assertTranscript(t, notes)
+
+	out := renderDevicesText(t, devices, w)
+	for _, want := range []string{
+		twinMark + "= same model",
 		// A linked twin is a trigger too: the twin mark wins. An unlinked one
 		// is marked all the same, its name is declared.
 		triggerMark + "           :1  MX Keys",
@@ -556,12 +555,8 @@ func TestRenderTwins(t *testing.T) {
 		}
 	}
 	// Without a twin there is no mark and no legend entry for it.
-	buf.Reset()
-	if err := renderDevices(&buf, devices, hostWiring{}); err != nil {
-		t.Fatalf("renderDevices: %v", err)
-	}
-	if strings.Contains(buf.String(), twinMark) {
-		t.Errorf("twin mark without a twin:\n%s", buf.String())
+	if out := renderDevicesText(t, devices, hostWiring{}); strings.Contains(out, twinMark) {
+		t.Errorf("twin mark without a twin:\n%s", out)
 	}
 }
 
@@ -583,17 +578,14 @@ func TestRenderSuggestionsReceiverOnlyTriggers(t *testing.T) {
 		t.Errorf("empty receiver: declared %+v", got)
 	}
 	// Without any device to declare, the suggestion is the attach-only one.
-	var buf bytes.Buffer
-	if err := renderSuggestions(&buf, noScreenWiring(probedDevice{hidDevice: keyboard.hidDevice}, empty)); err != nil {
-		t.Fatalf("renderSuggestions: %v", err)
-	}
-	if out := buf.String(); !strings.Contains(out, "# TAKE OVER ON ATTACH") || strings.Contains(out, "take-hid") {
+	out := renderSuggestionsText(t, noScreenWiring(probedDevice{hidDevice: keyboard.hidDevice}, empty))
+	if !strings.Contains(out, "# TAKE OVER ON ATTACH") || strings.Contains(out, "take-hid") {
 		t.Errorf("want the attach-only suggestion:\n%s", out)
 	}
 }
 
 func TestShouldProbe(t *testing.T) {
-	vendor := []ifaceUsage{{0x01, 0x06}, {0xFF43, 0x02}}
+	vendor := []ifaceUsage{kbdUsage, {0xFF43, 0x02}}
 	cases := []struct {
 		name string
 		dev  hidDevice
@@ -614,24 +606,12 @@ func TestShouldProbe(t *testing.T) {
 }
 
 func TestRenderSuggestionsNoCandidates(t *testing.T) {
-	devices := []probedDevice{
-		{hidDevice: hidDevice{
-			key:        deviceKey{vid: 0x1532, pid: 0x0285},
-			mfr:        "Razer",
-			product:    "DeathAdder V2",
-			interfaces: []ifaceUsage{{0x01, 0x02}},
-		}},
-	}
-	var buf bytes.Buffer
-	if err := renderSuggestions(&buf, noScreenWiring(devices...)); err != nil {
-		t.Fatalf("renderSuggestions: %v", err)
-	}
-	out := buf.String()
+	out := renderSuggestionsText(t, noScreenWiring(unprobedHID(0x1532, 0x0285, "Razer", "DeathAdder V2", mouseUsage)))
 	if !strings.Contains(out, "No trigger candidates detected") {
 		t.Error("missing no-candidates message")
 	}
-	if strings.Contains(out, "Suggested invocation") {
-		t.Error("unexpected suggestion when no candidates")
+	if strings.Contains(out, "connect --trigger") {
+		t.Errorf("unexpected suggestion when no candidates:\n%s", out)
 	}
 }
 
@@ -642,7 +622,10 @@ func TestProbeAllSkipsNonLogitech(t *testing.T) {
 		{key: deviceKey{vid: 0x1532, pid: 0x0285}, interfaces: []ifaceUsage{{0x01, 0x02}, {0xFF00, 0x01}}},
 		{key: deviceKey{vid: 0x1050, pid: 0x0407}, interfaces: []ifaceUsage{{0x01, 0x06}}},
 	}
-	out := probeAll(t.Context(), devices)
+	out := probeAll(t.Context(), devices, func(context.Context, uint16, uint16) (*hidpp.Inventory, error) {
+		t.Fatal("probe called for non-Logitech device")
+		return nil, nil
+	})
 	if len(out) != len(devices) {
 		t.Fatalf("probeAll returned %d devices, want %d", len(out), len(devices))
 	}
@@ -659,18 +642,16 @@ func TestProbeAllSkipsNonLogitech(t *testing.T) {
 func TestScanFailure(t *testing.T) {
 	cases := []struct {
 		name string
-		vid  uint16
 		err  error
 		want string
 	}{
-		{"permission", logitechVID, errPermission, permissionRemediation},
-		{"no answer", 0, errNoAnswer, "⏳ no answer"},
-		{"other", 0, errors.New("boom"), "⚠️ boom"},
+		{"permission", errPermission, permissionRemediation},
+		{"no answer", errNoAnswer, "⏳ no answer"},
+		{"other", errors.New("boom"), "⚠️ boom"},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			d := probedDevice{status: probeFailed, err: c.err}
-			d.key.vid = c.vid
 			if got := d.scanFailure(); !strings.Contains(got, c.want) {
 				t.Errorf("scanFailure() = %q, want substring %q", got, c.want)
 			}
@@ -679,16 +660,16 @@ func TestScanFailure(t *testing.T) {
 }
 
 func TestClassifyProbeErr(t *testing.T) {
-	if got := classifyProbeErr(fs.ErrPermission); got != errPermission {
-		t.Errorf("classifyProbeErr(fs.ErrPermission) = %v, want errPermission", got)
-	}
-	if got := classifyProbeErr(context.DeadlineExceeded); got != errNoAnswer {
-		t.Errorf("classifyProbeErr(DeadlineExceeded) = %v, want errNoAnswer", got)
-	}
-	// The context cause joined onto a probe error still classifies.
-	joined := errors.Join(errors.New("io"), context.DeadlineExceeded)
-	if got := classifyProbeErr(joined); got != errNoAnswer {
-		t.Errorf("classifyProbeErr(%v) = %v, want errNoAnswer", joined, got)
+	for _, c := range []struct{ err, want error }{
+		{fs.ErrPermission, errPermission},
+		{context.DeadlineExceeded, errNoAnswer},
+		{errors.Join(errors.New("io"), context.DeadlineExceeded), errNoAnswer},
+		{hidpp.ErrNotHIDPP, hidpp.ErrNotHIDPP},
+		{errors.Join(hidpp.ErrNotHIDPP, fs.ErrPermission), errPermission},
+	} {
+		if got := classifyProbeErr(c.err); got != c.want {
+			t.Errorf("classifyProbeErr(%v) = %v, want %v", c.err, got, c.want)
+		}
 	}
 	other := errors.New("boom")
 	if got := classifyProbeErr(other); got != other {
@@ -721,34 +702,13 @@ func TestDimNonTerminal(t *testing.T) {
 // never by its own VID:PID: its HID node lives as long as the pairing, so it
 // never attaches. Only the slot holding the link is offered.
 func TestRenderSuggestionsReceiverSlots(t *testing.T) {
-	shadowKbd := probedDevice{hidDevice: hidDevice{
-		key:        deviceKey{vid: 0x046d, pid: 0x4088},
-		mfr:        "Logitech",
-		product:    "ERGO K860",
-		interfaces: []ifaceUsage{{0x01, 0x06}},
-		shadow:     true,
-	}}
-	receiver := probedDevice{
-		hidDevice: hidDevice{
-			key:        deviceKey{vid: 0x046d, pid: 0xc52b},
-			mfr:        "Logitech",
-			product:    "USB Receiver",
-			interfaces: []ifaceUsage{{0xFF00, 0x01}},
-		},
-		status: probeOK,
-		inv: &hidpp.Inventory{
-			Kind: hidpp.KindReceiver,
-			Paired: []hidpp.PairedDevice{
-				{Index: 1, Kind: hidpp.KindMouse},                  // paired, on another host
-				{Index: 2, Kind: hidpp.KindKeyboard, Online: true}, // holds the link
-			},
-		},
-	}
-	var buf bytes.Buffer
-	if err := renderSuggestions(&buf, noScreenWiring(shadowKbd, receiver)); err != nil {
-		t.Fatalf("renderSuggestions: %v", err)
-	}
-	out := buf.String()
+	shadowKbd := unprobedHID(0x046d, 0x4088, "Logitech", "ERGO K860", kbdUsage)
+	shadowKbd.shadow = true
+	receiver := probedReceiver(0xc52b,
+		hidpp.PairedDevice{Index: 1, Kind: hidpp.KindMouse},                  // paired, on another host
+		hidpp.PairedDevice{Index: 2, Kind: hidpp.KindKeyboard, Online: true}, // holds the link
+	)
+	out := renderSuggestionsText(t, noScreenWiring(shadowKbd, receiver))
 	if !strings.Contains(out, "--trigger keyboard \\\n  --declare-hid 'keyboard 046d:c52b:2'\n") {
 		t.Errorf("missing linked keyboard slot trigger:\n%s", out)
 	}
@@ -761,16 +721,12 @@ func TestRenderSuggestionsReceiverSlots(t *testing.T) {
 }
 
 func TestIsTriggerExcludesShadow(t *testing.T) {
-	kbd := hidDevice{
-		key:        deviceKey{vid: 0x046d, pid: 0x4088},
-		interfaces: []ifaceUsage{{0x01, 0x06}},
-	}
-	if !(probedDevice{hidDevice: kbd}).isTrigger() {
+	kbd := unprobedHID(0x046d, 0x4088, "", "", kbdUsage)
+	if !kbd.isTrigger() {
 		t.Error("a real keyboard node must be a trigger candidate")
 	}
-	shadowed := kbd
-	shadowed.shadow = true
-	if (probedDevice{hidDevice: shadowed}).isTrigger() {
+	kbd.shadow = true
+	if kbd.isTrigger() {
 		t.Error("a receiver-shadowed node must not be a trigger candidate")
 	}
 }
@@ -821,12 +777,8 @@ func TestDeclFlagQuoting(t *testing.T) {
 
 func TestRenderNotes(t *testing.T) {
 	t.Run("backend down says why", func(t *testing.T) {
-		var buf bytes.Buffer
 		r := screen.Report{Backend: "ddcutil", Err: errors.New("ddcutil: exit status 1: No /dev/i2c devices exist.\nddcutil requires module i2c-dev.")}
-		if err := renderNotes(&buf, r, buildWiring(nil, r, nil)); err != nil {
-			t.Fatalf("renderNotes: %v", err)
-		}
-		out := buf.String()
+		out := renderNotesText(t, r, buildWiring(nil, r, nil))
 		want := "# ⚠️ ddcutil: exit status 1: No /dev/i2c devices exist.\n" +
 			"#    ddcutil requires module i2c-dev.\n"
 		if !strings.Contains(out, want) {
@@ -838,14 +790,10 @@ func TestRenderNotes(t *testing.T) {
 	})
 
 	t.Run("a known port needs no placeholder note", func(t *testing.T) {
-		var buf bytes.Buffer
 		r := screen.Report{Backend: "ddcutil", Displays: []screen.Display{
 			{Mfg: "DEL", Model: "DELL U2720Q", Input: 0x0F, InputOK: true},
 		}}
-		if err := renderNotes(&buf, r, buildWiring(nil, r, nil)); err != nil {
-			t.Fatalf("renderNotes: %v", err)
-		}
-		out := buf.String()
+		out := renderNotesText(t, r, buildWiring(nil, r, nil))
 		if !strings.Contains(out, "# Monitor: DELL U2720Q (DEL), mapping table standard, showing this host on dp1.\n") {
 			t.Errorf("missing the monitor line:\n%s", out)
 		}
@@ -855,19 +803,29 @@ func TestRenderNotes(t *testing.T) {
 	})
 
 	t.Run("an unread port says why", func(t *testing.T) {
-		var buf bytes.Buffer
 		r := screen.Report{Backend: "ddcutil", Displays: []screen.Display{
 			{Mfg: "DEL", Model: "DELL U2720Q", InputErr: errors.New("i2c busy\r\nsecond line\nthird line")},
 		}}
-		if err := renderNotes(&buf, r, buildWiring(nil, r, nil)); err != nil {
-			t.Fatalf("renderNotes: %v", err)
-		}
-		out := buf.String()
+		out := renderNotesText(t, r, buildWiring(nil, r, nil))
 		want := ", input unread: i2c busy\n#   second line\n#   third line.\n"
 		if !strings.Contains(out, want) {
 			t.Errorf("the read failure is not reported as comments:\n%s", out)
 		}
 		assertTranscript(t, out)
+	})
+
+	t.Run("pending monitor uses its own mapping table", func(t *testing.T) {
+		r := screen.Report{Backend: "ddcutil", Displays: []screen.Display{
+			{Mfg: "DEL", Model: "DELL U2720Q", Input: 0x0F, InputOK: true},
+			{Mfg: "GSM", Model: "LG ULTRAWIDE"},
+		}}
+		out := renderNotesText(t, r, buildWiring(nil, r, nil))
+		if !strings.Contains(unwrapNotes(out), "(dp1, hdmi1, hdmi2, usbc1") || strings.Contains(out, "dp2") {
+			t.Errorf("wrong aliases for pending LG monitor:\n%s", out)
+		}
+		if got := pendingScreenAliases([]screenDecl{{table: ""}, {table: "lg"}}); !strings.Contains(got, "standard:") || !strings.Contains(got, "lg:") {
+			t.Errorf("mixed pending tables = %q, want both table names", got)
+		}
 	})
 }
 
@@ -875,19 +833,13 @@ func TestRenderNotes(t *testing.T) {
 // without host=N, so the command still runs, and the notes say what is lost.
 func TestUnreadChannelOfLinkedTrigger(t *testing.T) {
 	receiver := probedReceiver(0xc548,
-		hidpp.PairedDevice{Index: 1, Kind: hidpp.KindKeyboard, Name: "MX Keys", Online: true},
-		hidpp.PairedDevice{Index: 2, Kind: hidpp.KindMouse, Name: "LIFT", Online: true})
+		hidpp.PairedDevice{Index: 1, Kind: hidpp.KindKeyboard, Name: "MX Keys", Online: true, ChangeHost: hidpp.ChangeHostSupported},
+		hidpp.PairedDevice{Index: 2, Kind: hidpp.KindMouse, Name: "LIFT", Online: true, ChangeHost: hidpp.ChangeHostSupported})
 	r := screen.Report{}
 	// The mouse answered its channel, the keyboard did not.
 	w := buildWiring([]probedDevice{receiver}, r, map[hidpp.Target]uint8{{VID: 0x046d, PID: 0xc548, Slot: 2}: 1})
-	var buf bytes.Buffer
-	if err := renderSuggestions(&buf, w); err != nil {
-		t.Fatalf("renderSuggestions: %v", err)
-	}
-	if err := renderNotes(&buf, r, w); err != nil {
-		t.Fatalf("renderNotes: %v", err)
-	}
-	out := buf.String()
+	out := renderSuggestionsText(t, w) + renderNotesText(t, r, w)
+	unwrapped := unwrapNotes(out)
 	for _, want := range []string{
 		"soft-kvm connect --trigger mx-keys \\\n" +
 			"  --declare-hid 'mx-keys 046d:c548:1' \\\n" +
@@ -899,14 +851,14 @@ func TestUnreadChannelOfLinkedTrigger(t *testing.T) {
 			"  --declare-hid 'mx-keys 046d:c548:1' \\\n" +
 			"  --declare-hid 'lift 046d:c548:2 host=1' \\\n" +
 			"  -A take-hid\n",
-		"# ⚠️ detect could not read the Easy-Switch channel of mx-keys: add host=N\n",
+		"# " + warnSign + "detect could not read the Easy-Switch channel of mx-keys: add host=N",
 	} {
-		if !strings.Contains(out, want) {
+		if !strings.Contains(out, want) && !strings.Contains(unwrapped, want) {
 			t.Errorf("missing %q in:\n%s", want, out)
 		}
 	}
-	if strings.Contains(out, "Add flags for the following devices") {
-		t.Errorf("a device the command declares is listed as left out:\n%s", out)
+	if strings.Contains(out, "#   --declare-hid 'mx-keys") {
+		t.Errorf("a device the command declares is listed as pending:\n%s", out)
 	}
 	assertTranscript(t, out)
 }
