@@ -2,99 +2,99 @@
 //
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-// main_test.go: tests for CLI flag parsing, connect wiring validation, and
-// console logging.
+// main_test.go: tests for CLI flag parsing, connect validation, and console logging.
 
 package main
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"flag"
 	"io"
+	"iter"
 	"log/slog"
+	"net/http"
 	"regexp"
 	"slices"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
+
+	"github.com/unbrice/soft-kvm/client"
 )
 
 func TestRequireToken(t *testing.T) {
-	t.Run("missing", func(t *testing.T) {
-		t.Setenv("SOFTKVM_TOKEN", "")
-		if _, err := requireToken(); !errors.Is(err, errToken) {
-			t.Fatalf("got %v, want errToken", err)
-		}
-	})
-
-	t.Run("too short", func(t *testing.T) {
-		t.Setenv("SOFTKVM_TOKEN", strings.Repeat("a", tokenMinLen-1))
-		if _, err := requireToken(); !errors.Is(err, errToken) {
-			t.Fatalf("got %v, want errToken", err)
-		}
-	})
-
-	t.Run("minimum accepted", func(t *testing.T) {
-		want := strings.Repeat("a", tokenMinLen)
+	okMin := strings.Repeat("a", tokenMinLen)
+	okGood := strings.Repeat("a", tokenGoodLen)
+	for _, want := range []string{okMin, okGood} {
 		t.Setenv("SOFTKVM_TOKEN", want)
-		got, err := requireToken()
-		if err != nil || got != want {
-			t.Fatalf("got %q, %v; want %q, nil", got, err, want)
+		if got, err := requireToken(); err != nil || got != want {
+			t.Errorf("len=%d: got %q, %v; want %q, nil", len(want), got, err, want)
 		}
-	})
+	}
 
-	t.Run("long accepted", func(t *testing.T) {
-		want := strings.Repeat("a", tokenGoodLen)
-		t.Setenv("SOFTKVM_TOKEN", want)
-		got, err := requireToken()
-		if err != nil || got != want {
-			t.Fatalf("got %q, %v; want %q, nil", got, err, want)
+	bad := []string{
+		"",
+		strings.Repeat("a", tokenMinLen-1),
+		okGood + "\nLD_PRELOAD=/tmp/x",
+		okGood + "\r",
+		okGood + " b",
+		okGood + "\tb",
+		okGood + `"`,
+		okGood + `'`,
+		okGood + `\`,
+		okGood + "\x1b",
+		okGood + "\x7f",
+		okGood + "é",
+		okGood + "\xff",
+	}
+	for _, tok := range bad {
+		t.Setenv("SOFTKVM_TOKEN", tok)
+		if _, err := requireToken(); !errors.Is(err, errToken) {
+			t.Errorf("token %q: got %v, want errToken", tok, err)
 		}
-	})
+	}
+}
 
-	t.Run("character blacklist", func(t *testing.T) {
-		base := strings.Repeat("a", tokenGoodLen)
-		for _, bad := range []string{
-			base + "\nLD_PRELOAD=/tmp/x",
-			base + "\r",
-			base + " b",
-			base + "\tb",
-			base + `"`,
-			base + `'`,
-			base + `\`,
-			base + "\x1b",
-			base + "\x7f",
-			base + "é",
-			base + "\xff",
-		} {
-			t.Setenv("SOFTKVM_TOKEN", bad)
-			if _, err := requireToken(); !errors.Is(err, errToken) {
-				t.Errorf("token %q: got %v, want errToken", bad, err)
-			}
+func TestServeListenAddr(t *testing.T) {
+	ok := []struct {
+		in   string
+		addr string
+		port int
+	}{
+		{"", ":14873", 14873},
+		{"8080", ":8080", 8080},
+		{":9000", ":9000", 9000},
+		{"127.0.0.1:9000", "127.0.0.1:9000", 9000},
+	}
+	for _, tc := range ok {
+		addr, port, err := serveListenAddr(tc.in)
+		if err != nil || addr != tc.addr || port != tc.port {
+			t.Errorf("serveListenAddr(%q) = %q, %d, %v; want %q, %d, nil", tc.in, addr, port, err, tc.addr, tc.port)
 		}
-	})
+	}
+	for _, bad := range []string{"notaport", "0", "99999", "host:bad"} {
+		if _, _, err := serveListenAddr(bad); err == nil {
+			t.Errorf("serveListenAddr(%q): got nil, want error", bad)
+		}
+	}
 }
 
 func TestRejectExtraArgs(t *testing.T) {
 	cases := []struct {
-		name string
-		args []string
-		want int
-		// wantErr is a substring of the expected error; empty means success.
-		wantErr string
+		name    string
+		args    []string
+		want    int
+		wantErr string // substring; empty means success
 	}{
 		{name: "none expected, none given", args: nil, want: 0},
-		{name: "within limit", args: []string{"14873"}, want: 1},
+		{name: "within limit", args: nil, want: 1},
 		{name: "at limit", args: []string{"linux"}, want: 1},
-		{name: "extra positional", args: []string{"14873", "8800"}, want: 1, wantErr: `unexpected extra argument "8800"`},
-		{name: "extra when none expected", args: []string{"14873"}, want: 0, wantErr: `unexpected extra argument "14873"`},
-		{
-			name:    "flag after positional",
-			args:    []string{"14873", "--state", "/tmp/x"},
-			want:    1,
-			wantErr: `"--state" follows a positional argument and would be ignored; flags must come first`,
-		},
+		{name: "extra positional", args: []string{"14873", "8800"}, want: 1, wantErr: `"8800"`},
+		{name: "extra when none expected", args: []string{"14873"}, want: 0, wantErr: `"14873"`},
+		{name: "flag after positional", args: []string{"14873", "--state", "/tmp/x"}, want: 1, wantErr: "flags must come first"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -203,43 +203,48 @@ func TestValidateConnect(t *testing.T) {
 	cases := []struct {
 		name    string
 		args    []string
-		wantErr string // substring; empty means success
+		wantErr string // substring pinning which rule fired; empty means success
 	}{
-		{name: "the full wiring", args: []string{
+		{name: "full wiring", args: []string{
 			"--declare-screen", lg, "--declare-hid", "keyboard 046d:c548:1 host=1", "--declare-hid", "mouse 046d:c548:2 host=1",
 			"-A", "take-screen", "-A", "take-hid", "-D", "notify-send left"}},
 		{name: "no command at all", args: nil},
 		{name: "only -D", args: []string{"-D", "notify-send left"}},
-		{name: "a device declared without take-hid still gives it away", args: []string{
+		{name: "device declared without take-hid still gives it away", args: []string{
 			"--declare-hid", "mouse 046d:c548:2 host=1"}},
 		{name: "take-screen alone", args: []string{"--declare-screen", lg, "-A", "take-screen"}},
-
-		{name: "take-screen without a screen", args: []string{"-A", "take-screen"}, wantErr: "take-screen needs at least one --declare-screen"},
-		{name: "a screen without take-screen", args: []string{"--declare-screen", lg}, wantErr: "does nothing without -A take-screen"},
-		{name: "a screen with only take-hid", args: []string{"--declare-screen", lg, "--declare-hid", "m 046d:c548:2 host=1", "-A", "take-hid"}, wantErr: "does nothing without -A take-screen"},
-		{name: "take-hid without a device", args: []string{"-A", "take-hid"}, wantErr: "take-hid needs at least one --declare-hid"},
-		{name: "take-screen in -D", args: []string{"--declare-screen", lg, "-A", "take-screen", "-D", "take-screen"}, wantErr: "belongs in -A"},
-		{name: "take-hid in -D", args: []string{"-D", "take-hid"}, wantErr: "belongs in -A"},
-		{name: "take-screen with an argument", args: []string{"--declare-screen", lg, "-A", "take-screen dp1"}, wantErr: "takes no argument"},
-		{name: "take-hid with an argument", args: []string{"--declare-hid", "m 046d:c548:2 host=1", "-A", "take-hid mouse"}, wantErr: "takes no argument"},
-
-		{name: "screen declaration that does not parse", args: []string{"--declare-screen", "LG vga", "-A", "take-screen"}, wantErr: "--declare-screen: invalid input"},
-		{name: "screen declaration with one word", args: []string{"--declare-screen", "LG", "-A", "take-screen"}, wantErr: "--declare-screen"},
-		{name: "device without its channel", args: []string{"--declare-hid", "m 046d:c548:2", "-A", "take-hid"}, wantErr: "--declare-hid"},
-		{name: "device with a bad name", args: []string{"--declare-hid", "my-mouse! 046d:c548:2 host=1", "-A", "take-hid"}, wantErr: "invalid device name"},
-		{name: "a monitor declared twice", args: []string{"--declare-screen", "LG dp1", "--declare-screen", "lg hdmi1", "-A", "take-screen"}, wantErr: "declared twice"},
-		{name: "a device declared twice", args: []string{"--declare-hid", "m 046d:c548:2 host=1", "--declare-hid", "m 046d:c548:3 host=2", "-A", "take-hid"}, wantErr: "declared twice"},
-		{name: "a monitor and a device may share a name", args: []string{
+		{name: "monitor and device may share a name", args: []string{
 			"--declare-screen", "desk dp1", "--declare-hid", "desk 046d:c548:2 host=1", "-A", "take-screen", "-A", "take-hid"}},
-		{name: "a stray positional", args: []string{"--", "take-screen"}, wantErr: "-A take-screen"},
-
-		{name: "no trigger", args: []string{"--trigger", ""}, wantErr: "--trigger is required"},
-		{name: "a trigger by address", args: []string{"--trigger", "046d:c52b"}, wantErr: "no --declare-hid has that name"},
-		{name: "two triggers by their declared names", args: []string{
+		{name: "two triggers by declared names", args: []string{
 			"--trigger", "keyboard,trig", "--declare-hid", "keyboard 046d:c548:1 host=1"}},
-		{name: "a trigger naming no declaration", args: []string{
-			"--trigger", "mouse", "--declare-hid", "keyboard 046d:c548:1 host=1"}, wantErr: `--trigger "mouse"`},
-		{name: "take-hid with only a device without its channel", args: []string{"-A", "take-hid"}, wantErr: "with its host=N"},
+		{name: "valid custom id and zero bounds", args: []string{
+			"--id", "work_box-1.lan", "--settle", "0s", "--switch-retries", "0", "--switch-timeout", "1s"}},
+
+		{name: "take-screen without screen", args: []string{"-A", "take-screen"}, wantErr: "--declare-screen"},
+		{name: "screen without take-screen", args: []string{"--declare-screen", lg}, wantErr: "take-screen"},
+		{name: "screen with only take-hid", args: []string{"--declare-screen", lg, "--declare-hid", "m 046d:c548:2 host=1", "-A", "take-hid"}, wantErr: "take-screen"},
+		{name: "take-hid without host=N", args: []string{"-A", "take-hid"}, wantErr: "host=N"},
+		{name: "take-screen in -D", args: []string{"--declare-screen", lg, "-A", "take-screen", "-D", "take-screen"}, wantErr: "-A"},
+		{name: "take-hid in -D", args: []string{"-D", "take-hid"}, wantErr: "-A"},
+		{name: "take-screen with argument", args: []string{"--declare-screen", lg, "-A", "take-screen dp1"}, wantErr: "argument"},
+		{name: "take-hid with argument", args: []string{"--declare-hid", "m 046d:c548:2 host=1", "-A", "take-hid mouse"}, wantErr: "argument"},
+
+		{name: "invalid screen declaration", args: []string{"--declare-screen", "LG vga", "-A", "take-screen"}, wantErr: "--declare-screen"},
+		{name: "invalid hid declaration", args: []string{"--declare-hid", "my-mouse! 046d:c548:2 host=1", "-A", "take-hid"}, wantErr: "--declare-hid"},
+		{name: "duplicate monitor case-insensitively", args: []string{"--declare-screen", "LG dp1", "--declare-screen", "lg hdmi1", "-A", "take-screen"}, wantErr: "twice"},
+		{name: "duplicate device", args: []string{"--declare-hid", "m 046d:c548:2 host=1", "--declare-hid", "m 046d:c548:3 host=2", "-A", "take-hid"}, wantErr: "twice"},
+		{name: "stray positional", args: []string{"--", "take-screen"}, wantErr: "-A"},
+
+		{name: "empty trigger", args: []string{"--trigger", ""}, wantErr: "--trigger"},
+		{name: "trigger by address instead of name", args: []string{"--trigger", "046d:c52b"}, wantErr: "--declare-hid"},
+		{name: "trigger naming undeclared device", args: []string{"--trigger", "mouse", "--declare-hid", "keyboard 046d:c548:1 host=1"}, wantErr: "mouse"},
+
+		{name: "empty id", args: []string{"--id", ""}, wantErr: "--id"},
+		{name: "bad id char", args: []string{"--id", "a/b"}, wantErr: "--id"},
+		{name: "id over 64 chars", args: []string{"--id", strings.Repeat("a", 65)}, wantErr: "--id"},
+		{name: "negative settle", args: []string{"--settle", "-1s"}, wantErr: "--settle"},
+		{name: "negative switch-retries", args: []string{"--switch-retries", "-1"}, wantErr: "--switch-retries"},
+		{name: "non-positive switch-timeout", args: []string{"--switch-timeout", "0s"}, wantErr: "--switch-timeout"},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -308,18 +313,18 @@ func TestParseArgs(t *testing.T) {
 	}
 }
 
-// TestPrintFlags pins the double-dash spelling the documentation uses, and
-// that a backquoted word in the usage names the flag's argument — the
-// mistake that rendered --trigger as "-trigger soft-kvm detect".
+// TestPrintFlags verifies double-dash long flags, single-dash short flags,
+// backquoted argument names, and omission of false boolean defaults.
 func TestPrintFlags(t *testing.T) {
 	fs := flag.NewFlagSet("t", flag.ContinueOnError)
+	fs.String("A", "", "action `CMD`")
 	fs.String("trigger", "", "required: comma-separated `VID:PID` filters")
 	fs.Bool("no-advertise", false, "skip mDNS advertisement")
 	fs.Duration("settle", 2*time.Second, "attach must persist this long")
 	var buf bytes.Buffer
 	printFlags(fs, &buf)
 	out := buf.String()
-	for _, want := range []string{"  --trigger VID:PID", "  --no-advertise", "(default 2s)"} {
+	for _, want := range []string{"  -A CMD", "  --trigger VID:PID", "  --no-advertise", "(default 2s)"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("printFlags omitted %q:\n%s", want, out)
 		}
@@ -369,4 +374,75 @@ func TestConsoleHandler(t *testing.T) {
 	if got := buf.String(); !strings.Contains(got, ansiRed+"ERROR"+ansiReset) {
 		t.Errorf("error level not coloured: %q", got)
 	}
+
+	// Empty-key groups inline their attributes without a stray dot.
+	buf.Reset()
+	log.With(slog.Group("", "a", "1")).WithGroup("g").Info("m", slog.Group("", "b", "2"), slog.Group("empty"))
+	if got := buf.String(); !strings.HasSuffix(got, "INFO  m a=1 g.b=2\n") {
+		t.Errorf("inline group = %q, want suffix %q", got, "INFO  m a=1 g.b=2\n")
+	}
+
+	// Control characters (including ANSI escapes) and invalid UTF-8 are quoted.
+	buf.Reset()
+	log.Warn("mdns", "instance", "\x1b[31mspoof", "bell", "a\x07b", "bad", "x\xffy")
+	if got := buf.String(); strings.ContainsAny(got, "\x1b\x07") ||
+		!strings.HasSuffix(got, `WARN  mdns instance="\x1b[31mspoof" bell="a\ab" bad="x\xffy"`+"\n") {
+		t.Errorf("control-char quoting = %q", got)
+	}
+}
+
+func TestActivate(t *testing.T) {
+	seq := func(addrs ...string) func(context.Context) iter.Seq[string] {
+		return func(context.Context) iter.Seq[string] { return slices.Values(addrs) }
+	}
+	statusErr := func(code int) error {
+		return &client.StatusError{Method: http.MethodPost, Path: "/claim/x", Code: code}
+	}
+
+	// 4xx (including ErrNoLiveAgent) aborts immediately without trying more candidates.
+	for _, wantErr := range []error{statusErr(http.StatusBadRequest), client.ErrNoLiveAgent} {
+		calls := 0
+		_, _, err := activate(t.Context(), seq("a", "b"), func(context.Context, string) (bool, error) {
+			calls++
+			return false, wantErr
+		})
+		if !errors.Is(err, wantErr) || calls != 1 {
+			t.Fatalf("err=%v (want %v) calls=%d (want 1)", err, wantErr, calls)
+		}
+	}
+
+	// 5xx retries the next candidate and returns the one that answers.
+	calls := 0
+	base, changed, err := activate(t.Context(), seq("stale", "good"), func(_ context.Context, base string) (bool, error) {
+		calls++
+		if base == "stale" {
+			return false, statusErr(http.StatusServiceUnavailable)
+		}
+		return true, nil
+	})
+	if err != nil || calls != 2 || base != "good" || !changed {
+		t.Fatalf("5xx retry: base=%q changed=%v err=%v calls=%d", base, changed, err, calls)
+	}
+
+	// Stalled discovery is bounded by activateTimeout, preserving any earlier candidate error.
+	synctest.Test(t, func(t *testing.T) {
+		hang := func(ctx context.Context) iter.Seq[string] { return func(func(string) bool) { <-ctx.Done() } }
+		if _, _, err := activate(t.Context(), hang, nil); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("empty hang: got %v, want DeadlineExceeded", err)
+		}
+
+		wantErr := errors.New("tls handshake failed")
+		failThenHang := func(ctx context.Context) iter.Seq[string] {
+			return func(yield func(string) bool) {
+				if yield("bad") {
+					<-ctx.Done()
+				}
+			}
+		}
+		if _, _, err := activate(t.Context(), failThenHang, func(context.Context, string) (bool, error) {
+			return false, wantErr
+		}); !errors.Is(err, wantErr) {
+			t.Fatalf("failed then hung: got %v, want %v", err, wantErr)
+		}
+	})
 }

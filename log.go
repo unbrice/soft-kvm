@@ -11,9 +11,11 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
-	"slices"
+	"strconv"
 	"strings"
 	"sync"
+	"unicode"
+	"unicode/utf8"
 )
 
 // ANSI attributes for the level tag and the trailing key=value pairs.
@@ -24,19 +26,16 @@ const (
 	ansiYellow = "\x1b[33m"
 )
 
-// consoleHandler renders records for a person watching a terminal: a clock,
-// a level tag, the message, then the attributes dimmed. The install
-// walkthrough asks people to run serve and connect by hand, and logfmt with
-// nanosecond timestamps is not readable there. Anything that is not a
-// terminal — a pipe, or journald under systemd — keeps the TextHandler, so
-// machine capture is unchanged.
+// consoleHandler renders log records for interactive terminals: a clock,
+// fixed-width level tag, message, and dimmed key=value attributes.
+// Non-terminal outputs use slog.TextHandler (see newLogHandler).
 type consoleHandler struct {
 	w      io.Writer
 	mu     *sync.Mutex
 	level  slog.Leveler
 	color  bool
 	attrs  string // preformatted by WithAttrs
-	groups []string
+	prefix string // dotted prefix prepended to attribute keys (from WithGroup)
 }
 
 func newConsoleHandler(w io.Writer, level slog.Leveler, color bool) *consoleHandler {
@@ -55,7 +54,7 @@ func (h *consoleHandler) WithAttrs(attrs []slog.Attr) slog.Handler {
 	var b strings.Builder
 	b.WriteString(h.attrs)
 	for _, a := range attrs {
-		c.appendAttr(&b, a)
+		appendAttr(&b, h.prefix, a)
 	}
 	c.attrs = b.String()
 	return &c
@@ -66,36 +65,44 @@ func (h *consoleHandler) WithGroup(name string) slog.Handler {
 		return h
 	}
 	c := *h
-	c.groups = append(slices.Clip(c.groups), name)
+	c.prefix += name + "."
 	return &c
 }
 
-// appendAttr writes one " key=value" pair, dotted with any open groups. A
-// group-valued attribute opens one more level, as the TextHandler does.
-func (h *consoleHandler) appendAttr(b *strings.Builder, a slog.Attr) {
+// appendAttr writes one " key=value" pair prefixed with any open groups. A
+// group-valued attribute opens one more level unless its key is empty, in
+// which case its attributes are inlined, matching slog.Handler's contract.
+func appendAttr(b *strings.Builder, prefix string, a slog.Attr) {
 	a.Value = a.Value.Resolve()
 	if a.Equal(slog.Attr{}) {
 		return
 	}
 	if a.Value.Kind() == slog.KindGroup {
-		inner := *h
-		inner.groups = append(slices.Clip(h.groups), a.Key)
+		if a.Key != "" {
+			prefix += a.Key + "."
+		}
 		for _, g := range a.Value.Group() {
-			inner.appendAttr(b, g)
+			appendAttr(b, prefix, g)
 		}
 		return
 	}
-	key := strings.Join(append(slices.Clip(h.groups), a.Key), ".")
-	fmt.Fprintf(b, " %s=%s", key, quoteValue(a.Value.String()))
+	b.WriteByte(' ')
+	b.WriteString(prefix)
+	b.WriteString(a.Key)
+	b.WriteByte('=')
+	b.WriteString(quoteValue(a.Value.String()))
 }
 
-// quoteValue quotes a value that would otherwise run into the next pair.
+// quoteValue quotes a value that would otherwise run into the next pair or
+// emit raw control characters to a terminal, matching slog.TextHandler's rule.
 func quoteValue(s string) string {
 	if s == "" {
 		return `""`
 	}
-	if strings.ContainsAny(s, " \t\n\r\"=") {
-		return fmt.Sprintf("%q", s)
+	if !utf8.ValidString(s) || strings.IndexFunc(s, func(r rune) bool {
+		return unicode.IsSpace(r) || !unicode.IsPrint(r) || r == '"' || r == '='
+	}) >= 0 {
+		return strconv.Quote(s)
 	}
 	return s
 }
@@ -139,7 +146,7 @@ func (h *consoleHandler) Handle(_ context.Context, r slog.Record) error {
 	var attrs strings.Builder
 	attrs.WriteString(h.attrs)
 	r.Attrs(func(a slog.Attr) bool {
-		h.appendAttr(&attrs, a)
+		appendAttr(&attrs, h.prefix, a)
 		return true
 	})
 	b.WriteString(h.dim(attrs.String()))

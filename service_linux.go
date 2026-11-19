@@ -33,20 +33,46 @@ var serviceFiles embed.FS
 
 // serveBinPath is where install serve copies the binary; the coordinator
 // unit bakes it (its ProtectHome=yes rules out a binary under home).
-const serveBinPath = "/usr/local/bin/soft-kvm"
-
 const (
+	serveBinPath    = "/usr/local/bin/soft-kvm"
 	serveUnitPath   = "/etc/systemd/system/soft-kvm-serve.service"
 	serveEnvDir     = "/etc/soft-kvm"
 	connectUnitPath = ".config/systemd/user/soft-kvm.service"
 	connectEnvDir   = ".config/soft-kvm"
+
+	// unitSettle is how long install waits before asking whether the unit is
+	// still up. `systemctl start` returns as soon as a Type=simple service has
+	// forked, so a unit that exits immediately — a rejected token, a device
+	// that is not there — reports success and only then starts crash-looping
+	// against Restart=always.
+	unitSettle = 2 * time.Second
 )
 
-// runSystemctl is the systemctl seam: every install/uninstall path
-// validates before calling it, so the tests never fork it. It returns the
-// output as well as the error because the install verification reads what
-// `is-active` printed, which is a word, not an exit status.
-var runSystemctl = func(ctx context.Context, args ...string) (string, error) {
+// serviceEnv bundles the filesystem root and OS hooks for service install and
+// uninstall so tests can run against an isolated t.TempDir() with stubbed
+// systemctl instead of touching host paths or leaking state across tests.
+type serviceEnv struct {
+	root         string
+	unitSettle   time.Duration
+	getEuid      func() int
+	runSystemctl func(ctx context.Context, args ...string) (string, error)
+	journalTail  func(ctx context.Context, scope []string, unit string) string
+}
+
+func defaultServiceEnv() serviceEnv {
+	return serviceEnv{
+		unitSettle:   unitSettle,
+		getEuid:      os.Geteuid,
+		runSystemctl: execSystemctl,
+		journalTail:  execJournalTail,
+	}
+}
+
+func (e serviceEnv) path(p string) string { return filepath.Join(e.root, p) }
+
+// execSystemctl invokes systemctl and returns its combined output alongside
+// any error, since install verification reads what `is-active` printed.
+func execSystemctl(ctx context.Context, args ...string) (string, error) {
 	cmd := exec.CommandContext(ctx, "systemctl", args...)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
@@ -55,37 +81,10 @@ var runSystemctl = func(ctx context.Context, args ...string) (string, error) {
 	return string(out), nil
 }
 
-// unitSettle is how long install waits before asking whether the unit is
-// still up. `systemctl start` returns as soon as a Type=simple service has
-// forked, so a unit that exits immediately — a rejected token, a device
-// that is not there — reports success and only then starts crash-looping
-// against Restart=always. A variable so the tests need not wait it out.
-var unitSettle = 2 * time.Second
-
-// verifyUnit reports whether the unit is running, and prints the tail of
-// its journal when it is not: the moment the person who typed install is
-// still watching is the moment to tell them.
-func verifyUnit(ctx context.Context, scope []string, unit string) error {
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-time.After(unitSettle):
-	}
-	out, _ := runSystemctl(ctx, append(slices.Clone(scope), "is-active", unit)...)
-	state := strings.TrimSpace(out)
-	if state == "active" {
-		slog.Info("service is running", "unit", unit)
-		return nil
-	}
-	fmt.Fprintln(os.Stderr, journalTail(ctx, scope, unit))
-	return fmt.Errorf("%s is %q, not active — the log above says why", unit, state)
-}
-
-// journalTail is the unit's last log lines, for an install that did not
-// take. journalctl takes --user in the same spelling systemctl does. A seam
-// like runSystemctl, so the tests fork nothing.
-var journalTail = func(ctx context.Context, scope []string, unit string) string {
-	args := append(slices.Clone(scope), "--no-pager", "-n", "20", "-u", unit)
+// execJournalTail returns the unit's last log lines for an install that did
+// not stay active. journalctl takes --user in the same spelling systemctl does.
+func execJournalTail(ctx context.Context, scope []string, unit string) string {
+	args := slices.Concat(scope, []string{"--no-pager", "-n", "20", "-u", unit})
 	out, err := exec.CommandContext(ctx, "journalctl", args...).CombinedOutput()
 	if err != nil && len(out) == 0 {
 		return fmt.Sprintf("(journalctl -u %s failed: %v)", unit, err)
@@ -93,19 +92,43 @@ var journalTail = func(ctx context.Context, scope []string, unit string) string 
 	return strings.TrimRight(string(out), "\n")
 }
 
+func (e serviceEnv) systemctl(ctx context.Context, scope []string, args ...string) (string, error) {
+	return e.runSystemctl(ctx, slices.Concat(scope, args)...)
+}
+
+// verifyUnit reports whether the unit is running, and prints the tail of
+// its journal when it is not: the moment the person who typed install is
+// still watching is the moment to tell them.
+func (e serviceEnv) verifyUnit(ctx context.Context, scope []string, unit string) error {
+	select {
+	case <-ctx.Done():
+		return context.Cause(ctx)
+	case <-time.After(e.unitSettle):
+	}
+	out, _ := e.systemctl(ctx, scope, "is-active", unit)
+	state := strings.TrimSpace(out)
+	if state == "active" {
+		slog.Info("service is running", "unit", unit)
+		return nil
+	}
+	fmt.Fprintln(os.Stderr, e.journalTail(ctx, scope, unit))
+	return fmt.Errorf("%s is %q, not active — the log above says why", unit, state)
+}
+
 func serviceCmd(ctx context.Context, args []string) error {
 	if len(args) == 0 {
 		serviceUsage()
 		return errUsage
 	}
+	env := defaultServiceEnv()
 	op, rest := args[0], args[1:]
 	switch op {
 	case "install":
-		return serviceInstall(ctx, rest)
+		return env.install(ctx, rest)
 	case "print":
 		return servicePrint(rest)
 	case "uninstall":
-		return serviceUninstall(ctx, rest)
+		return env.uninstall(ctx, rest)
 	default:
 		serviceUsage()
 		return errUsage
@@ -197,11 +220,8 @@ func checkSystemdArgs(args []string) error {
 	return nil
 }
 
-// validateServeArgs parses serve's raw argument tokens with the same flag
-// set serveCmd uses and applies everything serve validates after parsing:
-// the positional-address normalisation and the extra-argument rejection.
-// The raw tokens are what install bakes; this parse exists only so install
-// never accepts a syntax the runtime would reject.
+// validateServeArgs checks serve's raw arguments against systemd quoting rules
+// and serve's own flag and address validation.
 func validateServeArgs(args []string) error {
 	if err := checkSystemdArgs(args); err != nil {
 		return err
@@ -213,24 +233,15 @@ func validateServeArgs(args []string) error {
 	if err := parseArgs(fs, args); err != nil {
 		return err
 	}
-	rest := fs.Args()
-	if err := rejectExtraArgs("serve", rest, 1); err != nil {
+	if err := rejectExtraArgs("serve", fs.Args(), 1); err != nil {
 		return err
 	}
-	addr := ""
-	if len(rest) > 0 {
-		addr = rest[0]
-	}
-	if _, _, err := serveListenAddr(addr); err != nil {
-		return err
-	}
-	return nil
+	_, _, err = serveListenAddr(fs.Arg(0))
+	return err
 }
 
-// validateConnectArgs parses connect's raw argument tokens with the same
-// flag set connectCmd uses and applies everything connect validates after
-// parsing: a non-empty parsed --trigger, its list, the declarations,
-// and the -A/-D commands with the built-in takes used consistently.
+// validateConnectArgs checks connect's raw arguments against systemd quoting
+// rules and connect's own flag and wiring validation.
 func validateConnectArgs(args []string) error {
 	if err := checkSystemdArgs(args); err != nil {
 		return err
@@ -266,21 +277,21 @@ func validateConnectInstall(euid int, token string, args []string) error {
 	return validateConnectArgs(args)
 }
 
-// serviceInstall runs `soft-kvm service install [serve|connect|--] [args]`.
+// install runs `soft-kvm service install [serve|connect|--] [args]`.
 // Without serve or connect, it renders the install walkthrough — with
 // placeholders when given no arguments, or with the validated connect flags
 // filled in after `--`. All validation happens before any write or systemctl
 // call.
-func serviceInstall(ctx context.Context, args []string) error {
+func (e serviceEnv) install(ctx context.Context, args []string) error {
 	if len(args) == 0 {
 		return printInstallGuidance(nil)
 	}
 	kind, rawArgs := args[0], args[1:]
 	switch kind {
 	case "serve":
-		return installServe(ctx, rawArgs)
+		return e.installServe(ctx, rawArgs)
 	case "connect":
-		return installConnect(ctx, rawArgs)
+		return e.installConnect(ctx, rawArgs)
 	case "--":
 		return printInstallGuidance(rawArgs)
 	default:
@@ -294,9 +305,9 @@ func serviceInstall(ctx context.Context, args []string) error {
 // and the commands sit at column 0, so the output survives a pipe into a
 // file and can be edited into a setup script. The trial commands use
 // platform.ProgName ("go run ." in a checkout, "soft-kvm" otherwise); the
-// install commands use absolute paths — the resolved running binary for sudo
-// (whose secure_path would not find a local build) and /usr/local/bin/soft-kvm
-// for the user unit.
+// install commands use the resolved running binary path so sudo finds it
+// despite secure_path and agent-only hosts that skip `install serve` do not
+// get a broken /usr/local/bin/soft-kvm path.
 const bareInstallGuidance = `# soft-kvm runs as two services: one coordinator, one agent per host.
 # Both read the shared secret from SOFTKVM_TOKEN.
 
@@ -339,14 +350,15 @@ export SOFTKVM_TOKEN=$(openssl rand -hex 32)
 # your LAN, as root; hosts that only run an agent skip it. This command
 # installs /usr/local/bin/soft-kvm, /etc/soft-kvm/env and the system unit.
 sudo --preserve-env=SOFTKVM_TOKEN \
-  %s service install serve
+  %[1]s service install serve
 sudo systemctl daemon-reload
 
 # INSTALL AGENT on every host, as your regular user. This command writes
 # ~/.config/soft-kvm/env and a user unit that runs the binary you invoke
-# it with.
-/usr/local/bin/soft-kvm service install connect \
-  %s
+# it with (use /usr/local/bin/soft-kvm here if you installed the
+# coordinator above and plan to remove the downloaded binary).
+%[1]s service install connect \
+  %[2]s
 systemctl --user daemon-reload
 
 # Optional, once the services are installed:
@@ -399,17 +411,17 @@ func printInstallGuidance(connectArgs []string) error {
 	return nil
 }
 
-func installServe(ctx context.Context, rawArgs []string) error {
-	token, err := requireToken()
-	if err != nil {
+func (e serviceEnv) installServe(ctx context.Context, rawArgs []string) error {
+	token := os.Getenv("SOFTKVM_TOKEN")
+	if err := validateServeInstall(e.getEuid(), token, rawArgs); err != nil {
+		if !errors.Is(err, errToken) {
+			return err
+		}
 		self, selfErr := selfExecutable()
 		if selfErr != nil {
 			return err
 		}
 		return fmt.Errorf("%w\nhint: run `sudo --preserve-env=SOFTKVM_TOKEN %s service install serve ...` so the token reaches the install", err, quoteShellArg(self))
-	}
-	if err := validateServeInstall(os.Geteuid(), token, rawArgs); err != nil {
-		return err
 	}
 
 	self, err := selfExecutable()
@@ -420,7 +432,8 @@ func installServe(ctx context.Context, rawArgs []string) error {
 	if err != nil {
 		return err
 	}
-	unit, err := renderUnit(string(unitTpl), serveBinPath, rawArgs)
+	binPath := e.path(serveBinPath)
+	unit, err := renderUnit(string(unitTpl), binPath, rawArgs)
 	if err != nil {
 		return err
 	}
@@ -429,42 +442,37 @@ func installServe(ctx context.Context, rawArgs []string) error {
 		return err
 	}
 
-	if filepath.Clean(self) != serveBinPath {
-		if err := copyExecutable(self, serveBinPath); err != nil {
-			return fmt.Errorf("copying the binary to %s: %w", serveBinPath, err)
+	if filepath.Clean(self) != binPath {
+		if err := copyExecutable(self, binPath); err != nil {
+			return fmt.Errorf("copying the binary to %s: %w", binPath, err)
 		}
-		slog.Info("installed binary", "path", serveBinPath)
+		slog.Info("installed binary", "path", binPath)
 	} else {
-		slog.Info("binary already installed", "path", serveBinPath)
+		slog.Info("binary already installed", "path", binPath)
 	}
 
-	if err := os.MkdirAll(serveEnvDir, 0755); err != nil {
+	envPath := e.path(filepath.Join(serveEnvDir, "env"))
+	if err := writeAtomic(envPath, strings.NewReader(renderEnv(string(envTpl), token)), 0o600); err != nil {
 		return err
 	}
-	if err := os.WriteFile(filepath.Join(serveEnvDir, "env"), []byte(renderEnv(string(envTpl), token)), 0600); err != nil {
-		return err
-	}
-	slog.Info("wrote env file", "path", filepath.Join(serveEnvDir, "env"), "mode", "0600", "note", "re-running install re-renders it from the template and discards hand edits (e.g. SOFTKVM_LOG)")
+	slog.Info("wrote env file", "path", envPath, "mode", "0600", "note", "re-running install re-renders it from the template and discards hand edits (e.g. SOFTKVM_LOG)")
 
-	if err := os.WriteFile(serveUnitPath, []byte(unit), 0644); err != nil {
+	if err := writeAtomic(e.path(serveUnitPath), strings.NewReader(unit), 0o644); err != nil {
 		return err
 	}
 
-	if _, err := runSystemctl(ctx, "daemon-reload"); err != nil {
+	if _, err := e.systemctl(ctx, nil, "daemon-reload"); err != nil {
 		return err
 	}
-	if _, err := runSystemctl(ctx, "enable", "--now", "soft-kvm-serve"); err != nil {
+	if _, err := e.systemctl(ctx, nil, "enable", "--now", "soft-kvm-serve"); err != nil {
 		return err
 	}
-	return verifyUnit(ctx, nil, "soft-kvm-serve")
+	return e.verifyUnit(ctx, nil, "soft-kvm-serve")
 }
 
-func installConnect(ctx context.Context, rawArgs []string) error {
-	token, err := requireToken()
-	if err != nil {
-		return err
-	}
-	if err := validateConnectInstall(os.Geteuid(), token, rawArgs); err != nil {
+func (e serviceEnv) installConnect(ctx context.Context, rawArgs []string) error {
+	token := os.Getenv("SOFTKVM_TOKEN")
+	if err := validateConnectInstall(e.getEuid(), token, rawArgs); err != nil {
 		return err
 	}
 
@@ -489,39 +497,34 @@ func installConnect(ctx context.Context, rawArgs []string) error {
 		return err
 	}
 
-	if err := os.MkdirAll(filepath.Join(home, connectEnvDir), 0755); err != nil {
-		return err
-	}
 	envPath := filepath.Join(home, connectEnvDir, "env")
-	if err := os.WriteFile(envPath, []byte(renderEnv(string(envTpl), token)), 0600); err != nil {
+	if err := writeAtomic(envPath, strings.NewReader(renderEnv(string(envTpl), token)), 0o600); err != nil {
 		return err
 	}
 	slog.Info("wrote env file", "path", envPath, "mode", "0600")
 
 	unitPath := filepath.Join(home, connectUnitPath)
-	if err := os.MkdirAll(filepath.Dir(unitPath), 0755); err != nil {
-		return err
-	}
-	if err := os.WriteFile(unitPath, []byte(unit), 0644); err != nil {
+	if err := writeAtomic(unitPath, strings.NewReader(unit), 0o644); err != nil {
 		return err
 	}
 
-	if _, err := runSystemctl(ctx, "--user", "daemon-reload"); err != nil {
+	scope := []string{"--user"}
+	if _, err := e.systemctl(ctx, scope, "daemon-reload"); err != nil {
 		return err
 	}
-	if _, err := runSystemctl(ctx, "--user", "enable", "--now", "soft-kvm"); err != nil {
+	if _, err := e.systemctl(ctx, scope, "enable", "--now", "soft-kvm"); err != nil {
 		return err
 	}
-	if err := verifyUnit(ctx, []string{"--user"}, "soft-kvm"); err != nil {
+	if err := e.verifyUnit(ctx, scope, "soft-kvm"); err != nil {
 		return err
 	}
 	fmt.Println("To start the agent at boot without logging in: loginctl enable-linger")
 	return nil
 }
 
-// servicePrint renders the unit install would write — same argument
-// validation and rendering — but performs no euid, token or on-disk checks
-// and writes nothing: the unit goes to stdout for review or piping.
+// servicePrint renders the unit install would write — same argument validation
+// and rendering — but performs no euid, token or on-disk checks and writes
+// nothing: the unit goes to stdout for review or piping.
 func servicePrint(args []string) error {
 	if len(args) == 0 {
 		serviceUsage()
@@ -565,73 +568,104 @@ func servicePrint(args []string) error {
 	return nil
 }
 
-// serviceUninstall disables and removes the unit; the env files and
+// uninstall disables and removes the unit; the env files and
 // /usr/local/bin/soft-kvm are left untouched.
-func serviceUninstall(ctx context.Context, args []string) error {
-	if len(args) == 0 {
+func (e serviceEnv) uninstall(ctx context.Context, args []string) error {
+	if len(args) == 0 || (args[0] != "serve" && args[0] != "connect") {
 		serviceUsage()
 		return errUsage
 	}
-	home, err := os.UserHomeDir()
+	if err := rejectExtraArgs("service uninstall", args, 1); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return errUsage
+	}
+	var (
+		scope    []string
+		unit     string
+		unitPath string
+	)
+	if args[0] == "serve" {
+		unitPath = e.path(serveUnitPath)
+		if e.getEuid() != 0 {
+			return fmt.Errorf("service uninstall serve must run as root: it disables soft-kvm-serve and removes %s", unitPath)
+		}
+		unit = "soft-kvm-serve"
+	} else {
+		if e.getEuid() == 0 {
+			return errors.New("service uninstall connect must run as your regular user, not root: it removes a user unit under ~/.config/systemd/user")
+		}
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return err
+		}
+		scope, unit, unitPath = []string{"--user"}, "soft-kvm", filepath.Join(home, connectUnitPath)
+	}
+	return e.uninstallUnit(ctx, scope, unit, unitPath)
+}
+
+// uninstallUnit disables unit, removes unitPath, and reloads systemd. If
+// disable fails (e.g. a broken or already-unloaded unit), it still removes
+// the unit file and reloads systemd so stale files are not left behind.
+func (e serviceEnv) uninstallUnit(ctx context.Context, scope []string, unit, unitPath string) error {
+	var errs []error
+	if _, err := e.systemctl(ctx, scope, "disable", "--now", unit); err != nil {
+		slog.Warn("systemctl disable failed; continuing to remove unit file", "unit", unit, "error", err)
+		errs = append(errs, err)
+	}
+	if err := os.Remove(unitPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+		errs = append(errs, err)
+	}
+	if _, err := e.systemctl(ctx, scope, "daemon-reload"); err != nil {
+		errs = append(errs, err)
+	}
+	return errors.Join(errs...)
+}
+
+// writeAtomic creates parent directories if needed and replaces path via a
+// synced temp file in the same directory with explicit perm, so a crash never
+// leaves a partial file and an existing looser file cannot keep wider mode.
+func writeAtomic(path string, r io.Reader, perm os.FileMode) error {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(dir, "."+filepath.Base(path)+".tmp-*")
 	if err != nil {
 		return err
 	}
-	switch args[0] {
-	case "serve":
-		if _, err := runSystemctl(ctx, "disable", "--now", "soft-kvm-serve"); err != nil {
-			return err
+	tmpPath := tmp.Name()
+	ok := false
+	defer func() {
+		if !ok {
+			_ = tmp.Close()
+			_ = os.Remove(tmpPath)
 		}
-		if err := removeIfExists(serveUnitPath); err != nil {
-			return err
-		}
-		_, err := runSystemctl(ctx, "daemon-reload")
-		return err
-	case "connect":
-		if _, err := runSystemctl(ctx, "--user", "disable", "--now", "soft-kvm"); err != nil {
-			return err
-		}
-		if err := removeIfExists(filepath.Join(home, connectUnitPath)); err != nil {
-			return err
-		}
-		_, err := runSystemctl(ctx, "--user", "daemon-reload")
-		return err
-	default:
-		serviceUsage()
-		return errUsage
-	}
-}
-
-func removeIfExists(path string) error {
-	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+	}()
+	if _, err := io.Copy(tmp, r); err != nil {
 		return err
 	}
+	if err := tmp.Chmod(perm); err != nil {
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpPath, path); err != nil {
+		return err
+	}
+	ok = true
 	return nil
 }
 
-// copyExecutable copies src to dest via a temp file in the same directory
-// + rename, mode 0755, so a failed copy never leaves a partial binary at
-// dest.
+// copyExecutable copies src to dest atomically with mode 0755.
 func copyExecutable(src, dest string) error {
 	in, err := os.Open(src)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = in.Close() }()
-	tmp, err := os.CreateTemp(filepath.Dir(dest), ".soft-kvm-*")
-	if err != nil {
-		return err
-	}
-	defer func() { _ = os.Remove(tmp.Name()) }()
-	if _, err := io.Copy(tmp, in); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if err := tmp.Chmod(0755); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		return err
-	}
-	return os.Rename(tmp.Name(), dest)
+	return writeAtomic(dest, in, 0o755)
 }

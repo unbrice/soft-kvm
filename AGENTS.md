@@ -87,7 +87,7 @@ and `screen`; `model` imports `state`; `client` imports `state` and `identity`;
 | Package    | Files                                               | Concern                                                                                                                                                                                                                            |
 | ---------- | --------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | (root)     | `main.go`, `log.go`, `service_*.go`                 | CLI dispatch, one `flag.FlagSet` per subcommand, token checks, wiring; the terminal log format; the systemd service installer (Linux)                                                                                              |
-| `state`    | `state.go`                                          | the `/state` wire types — assignments and takes among them — and atomic JSON persistence                                                                                                                                           |
+| `state`    | `state.go`                                          | the `/state` wire types — assignments and takes among them — host ID validation (`ValidID`), and atomic JSON persistence                                                                                                           |
 | `model`    | `decider.go`                                        | the pure decision state machine, `Decide(now, Observation) ([]Decision, wake)`: no I/O, no goroutines, no clock                                                                                                                    |
 | `identity` | `tls.go`                                            | TLS server identity, derived client certificate and `kh=` fingerprint from the shared secret, via `crypto/hkdf`                                                                                                                    |
 | `discover` | `discover.go`                                       | mDNS advertise/browse; `Resolver` resolves the server address and caches it (cache path injected)                                                                                                                                  |
@@ -263,8 +263,8 @@ Two workflows publish binaries:
   elimination. A function name covers everything it does. `now time.Time` is a
   first parameter, after `ctx`.
 - **Layering:** state lives with what it describes, and callers ask it rather
-  than reach into it — `m.job.busy()`, not a loop over its tasks; no field set
-  as a side effect of another function. The kind of a thing is its type: one
+  than reach into it — `m.job.settled(...)`, not a loop over its tasks; no field
+  set as a side effect of another function. The kind of a thing is its type: one
   struct per kind, held in typed fields (`job.commands`, `job.assignments`),
   never a mixed list read through its first element.
 - **State:** store what happened, derive what to do. A deadline is a past event
@@ -272,7 +272,7 @@ Two workflows publish binaries:
   `RetrySpacing`); what is called for is recomputed from the facts each time
   (reconcile runs whenever the decider is idle), so nothing scheduled goes
   stale. A stored intention needs a reason, such as an edge with no level to
-  derive it from (`lastAttach`, answered by `claimedAttach`).
+  derive it from (`pendingAttach`, cleared on claim or detach).
 - **Cancellation:** `signal.NotifyContext` in `main`, one context down through
   everything; `context.Context` is a first parameter, never a struct field.
   Three blocking paths need explicit wiring:
