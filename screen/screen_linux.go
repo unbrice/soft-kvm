@@ -2,8 +2,8 @@
 //
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-// screen_linux.go: the screen write through ddcutil, aimed by EDID name
-// (SPEC §4.3, §5.6).
+// screen_linux.go: Linux DDC/CI screen backend using ddcutil, targeting
+// attached monitors by EDID name via /sys/class/drm.
 
 package screen
 
@@ -25,8 +25,8 @@ const backend = "ddcutil"
 // variable so the tests can point it at a temp dir.
 var drmEDIDs = "/sys/class/drm/*/edid"
 
-// DisplayNames is the macOS guard's presence check. The Linux desktop has no
-// guards (SPEC §6.1), so nothing calls it here.
+// DisplayNames is used by the macOS display-presence guard. Linux hosts have
+// no switching guards, so nothing calls it here.
 func DisplayNames() ([]string, error) { return nil, errors.ErrUnsupported }
 
 // attachedNames lists the EDID names of the monitors attached now. It reads
@@ -59,17 +59,24 @@ func attachedNames() ([]string, error) {
 	return names, nil
 }
 
-// Do writes w to the attached monitor named name, ignoring case, and fails
-// when the monitor ignored it, which ddcutil does not report. It reads the
-// input on screen first: one that is the input w selects is not written, and
-// one still answered after the write — or answered with a non-target input
-// after a silent first read while the monitor was mid-switch into this host —
-// means the write did not land (SPEC §4.3).
-// ErrNoDisplay means no attached monitor has the name. --noverify is
-// load-bearing: ddcutil's own verification fails on firmware that goes silent
-// on the input it just left, so a verifying write reports failure after
-// succeeding. The monitor is selected by --model rather than a bus number,
-// which changes on hotplug and across reboots (SPEC §6.1).
+// Do writes w to the attached monitor matching name (case-insensitively) via
+// ddcutil and checks after a settle delay that the monitor did not ignore it.
+// Firmware may silently drop a write (e.g. after idling on an input) while
+// ddcutil still exits 0, so Do reads Input Source (VCP 0x60) beforehand:
+//   - If the monitor already answers with w's target input, Do skips the write
+//     to avoid blanking it unnecessarily.
+//   - If the monitor is silent beforehand, Do still writes — silence from an
+//     inactive input cannot be distinguished from a broken DDC setup.
+//   - After writing, checkLeft fails if the monitor still answers with the
+//     pre-write input, or (when it was silent before, e.g. mid-switch into this
+//     host) answers with an input other than w's known target, allowing the
+//     agent to retry.
+//
+// ErrNoDisplay means no attached monitor carries name. Two ddcutil flags are
+// load-bearing: --noverify prevents ddcutil's own verification from reporting
+// failure on firmware that goes silent as soon as it leaves this input, and
+// --model avoids pinning a /dev/i2c-N bus number that changes across hotplug
+// and reboots (especially over DisplayPort AUX).
 func (w Write) Do(ctx context.Context, run Runner, name string) error {
 	names, err := attachedNames()
 	if err != nil {
@@ -92,8 +99,14 @@ func (w Write) Do(ctx context.Context, run Runner, name string) error {
 		argv = append(argv, fmt.Sprintf("--i2c-source-addr=0x%02X", w.Source))
 	}
 	w.mustBeValid()
-	if _, err := run(ctx, append(argv, "--model", model)); err != nil || (!shown && !hasTarget) {
+	if _, err := run(ctx, append(argv, "--model", model)); err != nil {
 		return err
+	}
+	// When the monitor was silent before the write and w has no known VCP 0x60
+	// read-back (e.g. a raw vendor value), post-write verification cannot tell
+	// whether the write landed.
+	if !shown && !hasTarget {
+		return nil
 	}
 	return checkLeft(ctx, run, model, before, shown, target)
 }
@@ -105,17 +118,22 @@ func (w Write) Do(ctx context.Context, run Runner, name string) error {
 // A variable so the tests need not wait.
 var settle = 5 * time.Second
 
-// checkLeft reads the monitor once it settled after a write: an error when it
-// still answers with the input before, or — when it was silent before the
-// write — answers with an input other than target once its transition in
-// completes.
+// checkLeft reads the monitor once it has settled after a write, returning an
+// error if it still answers with the pre-write input or — when it was silent
+// beforehand — finishes transitioning onto an input other than target.
 func checkLeft(ctx context.Context, run Runner, model string, before uint8, shown bool, target uint8) error {
 	select {
 	case <-ctx.Done():
 		return ctx.Err()
 	case <-time.After(settle):
 	}
-	if v, ok := readInput(ctx, run, model, true); ok && ((shown && v == before) || (!shown && v != target)) {
+	v, ok := readInput(ctx, run, model, true)
+	if !ok {
+		return nil
+	}
+	stayedOnOld := shown && v == before
+	landedElsewhere := !shown && v != target
+	if stayedOnOld || landedElsewhere {
 		return fmt.Errorf("%s ignored the write: back on input %#02x after %v", model, v, settle)
 	}
 	return nil

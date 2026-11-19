@@ -4,9 +4,10 @@
 
 // shadow_linux.go: kernelShadow for Linux. The logitech-djreceiver driver
 // creates one virtual hidraw node per receiver-paired peripheral, nested under
-// the receiver's hid device in sysfs. Those shadows accept HID++ writes but
-// never relay the replies to userspace; the paired device is reached through
-// the receiver's pairing slots instead (SPEC §5.5).
+// the receiver's HID device in sysfs. Those shadow nodes accept HID++ writes
+// but never relay replies back to userspace, and they persist for the lifetime
+// of the pairing rather than the radio link; paired devices are reached
+// through the receiver's pairing slots instead.
 
 package detect
 

@@ -2,32 +2,40 @@
 //
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-// agent.go: the connect agent — supervisor, generations, decision loop and
-// claims (SPEC §5.4, §11.3).
+// agent.go: the connect agent — supervisor, generations, decision loop, and
+// claims.
 //
-// Invariants this file is responsible for:
+// Invariants this package maintains:
 //
-//  1. *Decider is owned by the loop goroutine and never shared: it lives on
-//     the loop, not on agent.
-//  2. No observation carries a timestamp: the loop passes the time to Decide
-//     when it processes the observation.
-//  3. Channels are scoped by freshness (§4.1): attachCh/stateCh/arrivalCh are
-//     created per generation; results is run-level, capacity 1; decisions is
-//     run-level, capacity 4 (the worst case is a notification and the next
-//     issue in one batch while an earlier decision is still carried out);
-//     claims is run-level and unbuffered. Attach, state, result and decision
-//     sends are blocking (must not be lost); claim sends are non-blocking and
-//     coalescing (idempotent triggers); arrivalCh is capacity 1 and
-//     latest-wins, so the arrival watcher can never stall the loop.
+//  1. *model.Decider is owned exclusively by the loop goroutine and never
+//     shared: it is passed to loop rather than stored on agent.
+//  2. Observations carry no timestamps: loop reads the clock at the moment it
+//     processes each observation and passes now to Decide.
+//  3. Channels are scoped by lifetime and freshness:
+//     - attachCh, stateCh, and arrivalCh are created fresh per guards-up
+//       generation so stale events from a torn-down generation are discarded.
+//     - results (cap 1), decisions (cap 4 — worst case is a notification plus
+//       the next issue in one batch while an earlier decision is still being
+//       carried out), and claims (unbuffered) are run-level.
+//     - Attach, state, result, and decision sends block (must not be lost);
+//       claim sends are non-blocking and coalescing (claims are idempotent on
+//       the server); arrivalCh is cap 1 and latest-wins so the arrival watcher
+//       can never stall the loop.
 //  4. Every goroutine belongs to exactly one errgroup and exits only on its
-//     context or a sentinel. No goroutine outlives run.
-//  5. No blocking I/O on the loop goroutine. Exception: Save does a small
+//     context or the errGuardsDown sentinel. No goroutine outlives Run.
+//     Worker and claim loops are run-level so a guard flap never interrupts an
+//     in-flight DDC/CI write or claim; detector, state watcher, guard watcher,
+//     arrival watcher, and loop belong to the current guards-up generation.
+//  5. No blocking I/O on the loop goroutine. Exception: Save performs a small
 //     atomic file write inline; nothing downstream depends on it synchronously,
-//     and moving it would reorder it against logs for no gain.
-//  6. The loop decides nothing: every decision is a model.Decision. The
-//     worker and the arrival watcher carry out and report, and a result is an
-//     ordinary observation.
+//     and deferring it would reorder persistence against logs for no gain.
+//  6. The loop makes no policy decisions: every action is a model.Decision.
+//     The worker and arrival watcher carry out side effects and report back as
+//     ordinary Observations.
 
+// Package agent wires the pure model.Decider to the coordinator HTTP API,
+// trigger detectors, OS guards, child-process runners, and screen/HID
+// give-away backends. It contains no switch policy.
 package agent
 
 import (
@@ -51,21 +59,22 @@ import (
 )
 
 // DefaultSwitchTimeout bounds one --on-activation or --on-deactivation command
-// run, and one write giving an assignment away. A hung I²C write must not
-// freeze the agent (§4.3).
+// run, and one write giving an assignment away, so a hung I²C write cannot
+// freeze the agent.
 const DefaultSwitchTimeout = 30 * time.Second
 
 const (
-	// DefaultArrivalPoll and DefaultArrivalFor are how often, and for how
-	// long after a take, the assignee polls a device it took (SPEC §4.3).
+	// DefaultArrivalPoll and DefaultArrivalFor control how often, and for how
+	// long after a take, the assignee polls a HID device it took to report
+	// arrival to the coordinator.
 	DefaultArrivalPoll = 1 * time.Second
 	DefaultArrivalFor  = 60 * time.Second
 )
 
 const (
-	// backoffBase and backoffCap bound the exponential backoff with full
-	// jitter (SPEC §8). Jitter desynchronises the two agents after a shared
-	// outage.
+	// backoffBase and backoffCap bound exponential backoff with full jitter
+	// for reconnects, claim retries, and detector restarts. Full jitter
+	// desynchronises agents recovering from a shared coordinator outage.
 	backoffBase = 1 * time.Second
 	backoffCap  = 30 * time.Second
 
@@ -111,42 +120,44 @@ func (b *backoff) wait(ctx context.Context) error {
 }
 
 // Detector reports the startup trigger state and subsequent attach/detach
-// transitions (SPEC §11.2). Implementations: HID and receiver link events via
-// detect.Detector, and test fakes. Run returns nil on ctx cancellation.
+// transitions. Implementations are HID and receiver link watchers via
+// detect.Detector, plus test fakes. Run returns nil on ctx cancellation.
 type Detector interface {
 	Run(ctx context.Context, attach chan<- bool) error
 }
 
-// Guard reports whether this host may participate in switching (SPEC §11.2).
-// The reason distinguishes "dormant, no AC power" from "dormant, display not seen" in
-// logs. Linux has no guards; macOS checks AC power and display presence (§6.2).
+// Guard reports whether this host may participate in switching. The reason
+// distinguishes failure modes in logs (for example, "dormant, no AC power" vs.
+// "dormant, display not seen"). Linux uses a no-op guard; macOS checks AC
+// power and external display presence.
 type Guard interface {
 	OK(ctx context.Context) (ok bool, reason string)
 }
 
 // Runner executes one argv slice and reports the exit status: nil on exit 0,
-// an error wrapping *exec.ExitError otherwise. It is a func type, not an
-// interface: there is one implementation, and the seam the tests fake is the
-// runner itself (SPEC §11.2). Child output is captured and attached to the
-// error, never streamed.
+// an error wrapping *exec.ExitError otherwise. It is a func type rather than
+// an interface because production has one implementation (platform.Run) and
+// tests inject a fake function directly. Child output is captured and attached
+// to the error, never streamed.
 type Runner func(ctx context.Context, argv []string) error
 
 // ScreenWriter writes w to the attached monitor named name, once. It returns
-// screen.ErrNoDisplay when none has the name. Implemented by screen.Write.Do;
-// a func type for the reason Runner is (SPEC §11.2).
+// screen.ErrNoDisplay when no attached monitor has that name. Implemented by
+// screen.Write.Do; a func type rather than an interface for the same reason as
+// Runner.
 type ScreenWriter func(ctx context.Context, w screen.Write, name string) error
 
-// DeviceSender sends the device to an Easy-Switch channel. sent is false, with
-// a nil error, when the device is not linked to this host. Implemented by
-// hidpp.Target.Send (SPEC §11.2).
+// DeviceSender sends a HID++ device to an Easy-Switch channel. sent is false,
+// with a nil error, when the device is not linked to this host. Implemented by
+// hidpp.Target.Send.
 type DeviceSender func(ctx context.Context, t hidpp.Target, channel uint8) (sent bool, err error)
 
-// DevicePresence reports whether the device is linked to this host.
-// Implemented by hidpp.Target.Present (SPEC §11.2).
+// DevicePresence reports whether a HID++ device is currently linked to this
+// host. Implemented by hidpp.Target.Present.
 type DevicePresence func(ctx context.Context, t hidpp.Target) (bool, error)
 
-// Config is the wiring the agent loop needs. It contains no policy; that
-// lives in Decider (SPEC §11.3).
+// Config holds the wiring and timing knobs for Run. It carries no switch
+// policy; policy lives in model.Decider.
 type Config struct {
 	ID             string
 	ExplicitServer string
@@ -157,9 +168,9 @@ type Config struct {
 	Runner         Runner
 	Decider        *model.DeciderConfig
 	AgentStatePath string
-	// Screens and HIDs are this host's declarations: what take-screen and
-	// take-hid post, and — for HIDs, by name — how this host reaches a device
-	// another host took (SPEC §5.5, §5.6).
+	// Screens and HIDs are this host's local declarations: what take-screen and
+	// take-hid post to the coordinator, and (for HIDs, matched by Name) how
+	// this host reaches a device another host took.
 	Screens []screen.Declaration
 	HIDs    []hidpp.Declaration
 	// WriteScreen, SendHID and HIDPresent are the seams to the monitor and the
@@ -383,42 +394,15 @@ func attachObs(attached bool) model.Observation {
 }
 
 // loop is the only goroutine that touches m. It reads the clock at processing
-// time, dispatches the Decisions the Decider returns, and rearms its timer for
-// the decider's next deadline.
+// time, dispatches the Decisions Decide returns, and rearms its timer for the
+// decider's next deadline.
 func (a *agent) loop(ctx context.Context, m *model.Decider, attachCh <-chan bool, stateCh <-chan *state.ServerState, arrivalCh chan *state.ServerState) error {
 	timer := stoppedTimer()
-	send := func(d model.Decision) error {
-		select {
-		case a.decisions <- d:
-			return nil
-		case <-ctx.Done():
-			return ctx.Err()
-		}
-	}
 	decide := func(o model.Observation) error {
-		ds, wake := m.Decide(time.Now(), o) // the loop is the only clock (§11.3)
+		ds, wake := m.Decide(time.Now(), o) // Invariant 2: loop is the sole clock
 		for _, d := range ds {
-			if d.Log != "" {
-				slog.Info(d.Log)
-			}
-			if d.Save != nil {
-				if err := state.Save(a.cfg.AgentStatePath, *d.Save); err != nil {
-					slog.Error("failed to save agent state", "path", a.cfg.AgentStatePath, "error", err)
-				}
-			}
-			if d.Claim != "" {
-				// The claim is idempotent server-side: one dropped while
-				// another is in flight loses nothing.
-				select {
-				case a.claims <- d.Claim:
-				default:
-					slog.Debug("claim already in flight, coalesced", "id", d.Claim)
-				}
-			}
-			if hasWork(d) {
-				if err := send(d); err != nil {
-					return err
-				}
+			if err := a.dispatch(ctx, d); err != nil {
+				return err
 			}
 		}
 		if wake.IsZero() {
@@ -460,6 +444,37 @@ func (a *agent) loop(ctx context.Context, m *model.Decider, attachCh <-chan bool
 	}
 }
 
+// dispatch carries out one Decision from the loop: logging, persisting
+// agent.json inline, coalescing claims, and forwarding async work to workerLoop.
+func (a *agent) dispatch(ctx context.Context, d model.Decision) error {
+	if d.Log != "" {
+		slog.Info(d.Log)
+	}
+	if d.Save != nil {
+		if err := state.Save(a.cfg.AgentStatePath, *d.Save); err != nil {
+			slog.Error("failed to save agent state", "path", a.cfg.AgentStatePath, "error", err)
+		}
+	}
+	if d.Claim != "" {
+		// Claims are idempotent server-side: coalescing one while another is
+		// already in flight loses nothing.
+		select {
+		case a.claims <- d.Claim:
+		default:
+			slog.Debug("claim already in flight, coalesced", "id", d.Claim)
+		}
+	}
+	if !hasWork(d) {
+		return nil
+	}
+	select {
+	case a.decisions <- d:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
 // offerLatest hands s to the arrival watcher without ever blocking: a state
 // it has not read yet is replaced, since only the newest one matters. The
 // loop is the only sender, so the second send cannot lose a race.
@@ -498,10 +513,11 @@ func (a *agent) claimLoop(ctx context.Context) error {
 	}
 }
 
-// claim posts /claim/<id> with force=false, retrying up to four times with
-// exponential backoff capped at 30 s. Each attempt ranges the server
-// candidates under one 5 s context and claims against the first that answers.
-// Errors are logged; success caches the server address (SPEC §5.4.2, §8).
+// claim POSTs /claim/<id> with force=false and retake=false, retrying up
+// to four times with full-jitter exponential backoff capped at 30 s. Each
+// attempt iterates server candidates under one 5 s context and stops at the
+// first candidate that answers. Errors are logged; a claim that changes server
+// state caches the answering server address.
 func (a *agent) claim(ctx context.Context, id string) {
 	b := a.newBackoff()
 	for attempt := 0; attempt < 4; attempt++ {

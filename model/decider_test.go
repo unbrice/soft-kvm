@@ -419,17 +419,17 @@ func TestDeactivation(t *testing.T) {
 }
 
 // Each -A or -D command is a task of its own, all issued together and run in
-// parallel: a retry re-runs only those that failed, and a flip drops the
-// retries (SPEC §4.3).
+// parallel: a retry re-runs only the commands that failed, and an ownership
+// flip drops any pending retries.
 func TestCommands(t *testing.T) {
-	two := func(t *testing.T, id string, rec state.AgentState) *Decider {
+	threeCmds := func(t *testing.T, id string, rec state.AgentState) *Decider {
 		cfg := testConfig(id)
 		cfg.OnActivation = [][]string{{"a"}, {"b"}, {"c"}}
 		return mustDecider(t, cfg, &rec)
 	}
 
 	t.Run("a retry re-runs only the commands that failed", func(t *testing.T) {
-		m := two(t, "linux", agentAt("mac", 1, nil))
+		m := threeCmds(t, "linux", agentAt("mac", 1, nil))
 		want(t, m.decide(at(0), state_(mk("linux", 2))), "run:a,b,c")
 		want(t, m.decide(at(0), Observation{Ran: ran(errors.New("x"), nil, errors.New("y"))}), "wake:1")
 		want(t, m.decide(at(1), Observation{}), "run:a,c")
@@ -439,7 +439,7 @@ func TestCommands(t *testing.T) {
 	})
 
 	t.Run("a command with no result counts as failed", func(t *testing.T) {
-		m := two(t, "linux", agentAt("mac", 1, nil))
+		m := threeCmds(t, "linux", agentAt("mac", 1, nil))
 		m.decide(at(0), state_(mk("linux", 2)))
 		ds := m.decide(at(5), Observation{Ran: ran(nil)})
 		want(t, ds, "run:b,c")
@@ -447,7 +447,7 @@ func TestCommands(t *testing.T) {
 	})
 
 	t.Run("a flip drops the retries; what succeeded is done", func(t *testing.T) {
-		m := two(t, "linux", agentAt("mac", 1, nil))
+		m := threeCmds(t, "linux", agentAt("mac", 1, nil))
 		m.decide(at(0), state_(mk("linux", 2)))
 		want(t, m.decide(at(1), state_(mk("mac", 3))))
 		ds := m.decide(at(2), Observation{Ran: ran(nil, errors.New("x"), nil)})
@@ -459,7 +459,7 @@ func TestCommands(t *testing.T) {
 	})
 
 	t.Run("a command still failing is logged by name, and the record moves on", func(t *testing.T) {
-		m := two(t, "linux", agentAt("mac", 1, nil))
+		m := threeCmds(t, "linux", agentAt("mac", 1, nil))
 		m.decide(at(0), state_(mk("linux", 2)))
 		fail := ran(nil, errors.New("exit 1"), nil)
 		var ds outcome
@@ -491,7 +491,9 @@ func TestCommands(t *testing.T) {
 }
 
 func TestGiveAwayGates(t *testing.T) {
-	// Every combination of the §4.3 gates a pending assignment passes.
+	// Exhaustively test every combination of the give-away gates on a pending
+	// assignment: already handled, already arrived, assignee liveness, per-name
+	// cooldown, global breaker, and self-assignment.
 	for _, seenSame := range []bool{false, true} {
 		for _, arrived := range []bool{false, true} {
 			for _, assigneeLive := range []bool{true, false} {

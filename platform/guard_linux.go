@@ -2,13 +2,14 @@
 //
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-// Linux guard: the always-on desktop has no guards (SPEC §6.2).
+// guard_linux.go: no-op switching guard for always-on Linux hosts.
 
 package platform
 
 import "context"
 
-// Guard is the Linux no-op guard.
+// Guard is the Linux no-op guard: an always-on desktop has no battery or
+// docking checks and is always allowed to participate in switching.
 type Guard struct{}
 
 // NewGuard returns a Linux guard; its arguments are ignored.

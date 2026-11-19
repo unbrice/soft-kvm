@@ -2,8 +2,7 @@
 //
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-// run.go: the argv runner (SPEC §11.2) and the §11.1 child-process
-// conventions.
+// run.go: argv child-process runner and graceful cancellation conventions.
 
 package platform
 
@@ -19,9 +18,14 @@ import (
 	"time"
 )
 
-// CommandContext builds a *exec.Cmd with the §11.1 conventions: cancel sends
-// SIGTERM first (a SIGKILL mid-I2C transaction is the fallback, not the first
-// move), and WaitDelay bounds how long SIGKILL is withheld.
+// cancelWaitDelay bounds how long CommandContext waits after sending SIGTERM
+// before falling back to SIGKILL and closing child I/O pipes.
+const cancelWaitDelay = 2 * time.Second
+
+// CommandContext builds an *exec.Cmd that cancels gracefully: unlike the
+// stdlib default (immediate SIGKILL), it sends SIGTERM first and withholds
+// SIGKILL for cancelWaitDelay so tools such as ddcutil are not terminated
+// mid-I²C transaction.
 func CommandContext(ctx context.Context, argv []string) *exec.Cmd {
 	cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
 	cmd.Cancel = func() error {
@@ -31,7 +35,7 @@ func CommandContext(ctx context.Context, argv []string) *exec.Cmd {
 		}
 		return err
 	}
-	cmd.WaitDelay = 2 * time.Second
+	cmd.WaitDelay = cancelWaitDelay
 	return cmd
 }
 
@@ -62,9 +66,10 @@ func Output(ctx context.Context, argv []string) ([]byte, error) {
 	return out.Bytes(), nil
 }
 
-// ShellArgv wraps the --notify-cmd flag string for `sh -c` — its per-OS
-// defaults carry shell quoting, so it runs through a shell. The trailing
-// SWITCH-CMD is the opposite: an argv slice, never a shell string (SPEC §9).
+// ShellArgv wraps a --notify-cmd string for `sh -c`. Its per-OS defaults carry
+// shell quoting (such as osascript and notify-send arguments), making it the
+// sole command run through a shell; -A/--on-activation and -D/--on-deactivation
+// commands are split into argv slices directly and never passed to a shell.
 func ShellArgv(cmdline string) []string {
 	return []string{"sh", "-c", cmdline}
 }

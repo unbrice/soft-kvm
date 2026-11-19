@@ -109,8 +109,8 @@ func TestStateFileComplete(t *testing.T) {
 	}
 }
 
-// Assignment encodes every field, so a client decoding into a reused struct
-// never keeps a stale one (SPEC §7).
+// Assignment encodes every field without omitempty, so a client decoding into
+// a reused struct never keeps a stale value.
 func TestAssignmentEncodesEveryField(t *testing.T) {
 	data, err := json.Marshal(Assignment{Kind: KindHID, Name: "mouse"})
 	if err != nil {
@@ -124,9 +124,9 @@ func TestAssignmentEncodesEveryField(t *testing.T) {
 }
 
 func TestAssignmentKey(t *testing.T) {
-	h := Assignment{Kind: KindScreen, Name: "LG"}
-	if h.Key() != (AssignmentKey{KindScreen, "LG"}) || h.Key().String() != "screen/LG" {
-		t.Errorf("Key() = %+v / %q", h.Key(), h.Key().String())
+	a := Assignment{Kind: KindScreen, Name: "LG"}
+	if a.Key() != (AssignmentKey{KindScreen, "LG"}) || a.Key().String() != "screen/LG" {
+		t.Errorf("Key() = %+v / %q", a.Key(), a.Key().String())
 	}
 }
 

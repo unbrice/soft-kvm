@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-// service_darwin.go: the service subcommand is Linux-only (SPEC §6.2).
+// service_darwin.go: stub for the Linux-only service subcommand on macOS.
 
 package main
 

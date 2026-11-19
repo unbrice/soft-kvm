@@ -2,9 +2,11 @@
 //
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-// discover.go: mDNS advertise/browse and server address resolution (SPEC §5.1,
-// §8).
+// discover.go: mDNS service advertisement, browsing, and server address resolution.
 
+// Package discover advertises the coordinator over mDNS and resolves candidate
+// server addresses through the fallback chain: explicit flag, SOFTKVM_SERVER
+// env, cached address, and repeated mDNS browse rounds.
 package discover
 
 import (
@@ -22,8 +24,18 @@ import (
 	"github.com/grandcat/zeroconf"
 )
 
-// serviceType is the mDNS service type advertiser and browsers must agree on.
-const serviceType = "_soft-kvm._tcp"
+const (
+	// serviceType is the mDNS service type advertiser and browsers must agree on.
+	serviceType = "_soft-kvm._tcp"
+
+	// browseRoundTimeout bounds a single mDNS browse query. Short rounds cause
+	// re-browsing to retransmit the multicast query, surviving dropped packets
+	// on WiFi.
+	browseRoundTimeout = 3 * time.Second
+
+	browseInitialBackoff = time.Second
+	browseMaxBackoff     = 60 * time.Second
+)
 
 // Advertise registers the server under _soft-kvm._tcp.local. with instance
 // name `instance` on `port` and the TXT record from txtRecord. The returned
@@ -36,24 +48,24 @@ func Advertise(instance string, port int, fp string) (stop func(), err error) {
 	return func() { srv.Shutdown() }, nil
 }
 
-// txtRecord builds the advertised TXT record: the protocol version, the
-// instance id and the key fingerprint — NEVER the token, it is broadcast to
-// the whole LAN (SPEC §5.1, §9).
+// txtRecord builds the advertised TXT record: protocol version, instance ID,
+// and key fingerprint — never SOFTKVM_TOKEN itself, since mDNS broadcasts
+// unencrypted to every device on the LAN.
 func txtRecord(instance, fp string) []string {
 	return []string{"proto=1", "id=" + instance, "kh=" + fp}
 }
 
-// browseRound runs one mDNS browse round (the caller supplies the timeout via
-// ctx, SPEC §5.1 uses 3 s) and yields every address of every matching entry as
-// "host:port", ranked per rankAddrs. Entries whose kh= fingerprint is missing
-// or differs from wantFP are warned about once per distinct fingerprint and
-// skipped; an empty wantFP disables the check. Iteration stops when yield
-// returns false, ctx ends, or an entry error occurs.
+// browseRound runs one mDNS browse round bounded by ctx (typically
+// browseRoundTimeout) and yields every address of every matching entry as
+// "host:port", ordered by rankAddrs. Entries whose kh= fingerprint is missing
+// or differs from wantFP are warned about once per distinct fingerprint in the
+// round and skipped; an empty wantFP disables the check. Iteration stops when
+// yield returns false, ctx ends, or resolver setup fails.
 //
 // grandcat/zeroconf is unmaintained (v1.0.0, 2021; last commit 2023) and two
 // of its known bugs shape this function: reusing a resolver or entries
 // channel across Browse calls races into close-of-closed-channel panics
-// (#118, #113), so every round builds both fresh; and the mainloop drops an
+// (#118, #113), so every round allocates both fresh; and the mainloop drops an
 // entry whose first response carries no A/AAAA record (#124), which the retry
 // loop in Resolver.Resolve absorbs.
 func browseRound(ctx context.Context, wantFP string, yield func(string) bool) error {
@@ -62,9 +74,8 @@ func browseRound(ctx context.Context, wantFP string, yield func(string) bool) er
 		return err
 	}
 
-	// Buffered: zeroconf's mainloop sends with no ctx select, so an
-	// unbuffered channel would strand that goroutine on a send racing the
-	// round's timeout (SPEC §5.1).
+	// Buffered: zeroconf's mainloop sends with no ctx select, so an unbuffered
+	// channel would strand that goroutine on a send racing the round's timeout.
 	entries := make(chan *zeroconf.ServiceEntry, 1)
 	if err := resolver.Browse(ctx, serviceType, "local.", entries); err != nil {
 		return err
@@ -142,16 +153,20 @@ func NewResolver(cachePath string) *Resolver {
 	return &Resolver{cachePath: cachePath}
 }
 
-// Resolve implements the SPEC §5.1 resolution order: explicit
-// override → SOFTKVM_SERVER env → cached address → mDNS browse. It
-// streams "host:port" candidates instead of resolving to one: the caller
-// tries each with the real TLS-verified request until one connects. Explicit
-// and env yield once; the cached address yields first, then resolution falls
-// through to mDNS so a stale entry is no longer terminal. The browse yields
-// every ranked address of every fingerprint-matching entry, re-browsing in 3 s
-// rounds with exponential backoff capped at 60 s, until ctx is cancelled.
-// wantFP filters mDNS entries by their kh= fingerprint; empty disables the
-// check.
+// Resolve streams "host:port" server candidates in priority order:
+//
+//  1. explicit override (--server flag) — yields once and stops
+//  2. SOFTKVM_SERVER environment variable — yields once and stops
+//  3. cached address from the last working connection — yields first, then
+//     falls through to mDNS so a stale cache entry is never terminal
+//  4. mDNS browse — 3 s rounds with exponential backoff (1 s to 60 s) until ctx
+//     is cancelled
+//
+// Streaming candidates rather than resolving to one address lets the caller
+// prove reachability and TLS identity with a real request and keep iterating on
+// failure (absorbing stale caches, unreachable bridge IPs, and rogue LAN
+// advertisements). wantFP filters mDNS entries by their kh= fingerprint; empty
+// disables the check.
 func (r *Resolver) Resolve(ctx context.Context, explicit, wantFP string) iter.Seq[string] {
 	return func(yield func(string) bool) {
 		if explicit != "" {
@@ -169,11 +184,11 @@ func (r *Resolver) Resolve(ctx context.Context, explicit, wantFP string) iter.Se
 			// Fall through to mDNS: the cached address may be stale.
 		}
 
-		backoff := time.Second
+		backoff := browseInitialBackoff
 		for ctx.Err() == nil {
-			// 3 s per browse round (SPEC §5.1): re-browsing retransmits the
-			// query, which is what survives a dropped multicast on WiFi.
-			bctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+			// A short per-round timeout forces re-browsing to retransmit the
+			// multicast query, which survives dropped packets on WiFi.
+			bctx, cancel := context.WithTimeout(ctx, browseRoundTimeout)
 			yielded, stopped := false, false
 			err := browseRound(bctx, wantFP, func(addr string) bool {
 				yielded = true
@@ -197,12 +212,7 @@ func (r *Resolver) Resolve(ctx context.Context, explicit, wantFP string) iter.Se
 			case <-ctx.Done():
 				return
 			}
-			if backoff < 60*time.Second {
-				backoff *= 2
-				if backoff > 60*time.Second {
-					backoff = 60 * time.Second
-				}
-			}
+			backoff = min(backoff*2, browseMaxBackoff)
 		}
 	}
 }
@@ -221,8 +231,8 @@ func (r *Resolver) Save(addr string) {
 }
 
 // load reads the last successfully used server address from the cache path.
-// Any problem (missing file, bad permissions, etc.) returns "" so resolution
-// falls through to mDNS (SPEC §5.1).
+// Any error (missing file, bad permissions, etc.) returns "" so Resolve falls
+// through to mDNS.
 func (r *Resolver) load() string {
 	data, err := os.ReadFile(r.cachePath)
 	if err != nil {

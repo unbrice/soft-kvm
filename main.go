@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-// main.go: CLI dispatch and flag sets (SPEC §5, §11).
+// main.go: CLI dispatch, subcommand flag sets, and wiring.
 
 package main
 
@@ -62,9 +62,9 @@ func parseArgs(fs *flag.FlagSet, args []string) error {
 	}
 }
 
-// newLogHandler picks the log format for w: the console format when a
-// person is watching, logfmt otherwise, so a pipe and journald keep the
-// machine-readable form (SPEC §11).
+// newLogHandler picks the log format for w: the human-readable console format
+// when stderr is a terminal, and logfmt otherwise so pipes, journald, and
+// LaunchAgent log files keep machine-readable output.
 func newLogHandler(w *os.File, level slog.Leveler) slog.Handler {
 	if platform.IsTerminal(w) {
 		return newConsoleHandler(w, level, platform.WantsColor(w))
@@ -160,30 +160,32 @@ func usageTo(w io.Writer) {
   service <install|print|uninstall> [serve|connect] [args]
 
 Flags precede positional arguments. SOFTKVM_TOKEN (env) is required for
-serve, activate and connect; detect needs no token. SOFTKVM_SERVER overrides
-server discovery (SPEC §5); SOFTKVM_LOG=debug turns on debug logs. connect's
--A (--on-activation) and -D (--on-deactivation) commands run when this host
-becomes, or stops being, the owner; each is one quoted string, split into an
-argv without a shell (SPEC §5.4, §9). "take-screen" and "take-hid" are
+serve, activate and connect; detect needs no token. SOFTKVM_SERVER (HOST:PORT)
+overrides mDNS server discovery; SOFTKVM_LOG=debug turns on debug logs.
+connect's -A (--on-activation) and -D (--on-deactivation) commands run when
+this host becomes, or stops being, the owner; each is one quoted string,
+split into an argv with no shell expansion. "take-screen" and "take-hid" are
 commands of the -A list, run at their place in the order; connect runs them
 itself instead of exec'ing them. They post this host's --declare-screen and
 --declare-hid declarations so the other hosts move the monitor and the
-peripherals here (SPEC §5.5, §5.6). -D refuses them: only the owner takes.
-detect prints the connect line that fits this host.
+peripherals here. -D refuses them: only the owner takes. detect prints the
+connect line that fits this host.
 `, platform.ProgName)
 }
 
-// checkToken applies the shared-secret length rules. The TLS identity and
-// the mDNS kh= fingerprint are both deterministic, salt-free functions of
-// the token, so a weak token is one offline dictionary pass away from
-// compromise (SPEC §9): refuse clearly weak ones, warn on short ones.
-// Kept pure — no environment reads — so the service-install validators and
-// their tests can call it directly.
 const (
 	tokenMinLen  = 16
 	tokenGoodLen = 32
 )
 
+// checkToken validates the shared secret's length and character set. Both
+// the TLS identity and the mDNS kh= fingerprint are deterministic, salt-free
+// HKDF derivations of the token, so anyone who observes a handshake or
+// broadcast can test candidate secrets offline: refuse tokens shorter than
+// tokenMinLen, warn below tokenGoodLen, and reject whitespace, control
+// characters, quotes, backslashes, or non-ASCII bytes so the value is safe
+// in systemd EnvironmentFile templates. Kept pure — no environment reads —
+// so the service-install validators and their tests can call it directly.
 func checkToken(token string) (string, error) {
 	if token == "" {
 		return "", errToken
@@ -206,16 +208,16 @@ func checkToken(token string) (string, error) {
 	return token, nil
 }
 
-// requireToken reads the shared secret from the environment — never a flag
-// (SPEC §5).
+// requireToken reads the shared secret from SOFTKVM_TOKEN rather than a CLI
+// flag so it never appears in process lists or shell history.
 func requireToken() (string, error) {
 	return checkToken(os.Getenv("SOFTKVM_TOKEN"))
 }
 
 // rejectExtraArgs fails a subcommand that expects at most want positional
 // arguments when Parse left more in args. Stdlib flag stops parsing at the
-// first positional, so a flag placed after one would be silently ignored;
-// a flag-looking extra gets a hint (SPEC §11).
+// first positional, so a flag placed after one would otherwise be silently
+// ignored; a flag-looking extra gets a hint to place flags first.
 func rejectExtraArgs(name string, args []string, want int) error {
 	if len(args) <= want {
 		return nil
@@ -314,7 +316,8 @@ func serveCmd(ctx context.Context) error {
 	if !*flags.noAdvertise {
 		stopAdv, err := discover.Advertise(*flags.instance, port, identity.KeyFingerprint(token))
 		if err != nil {
-			// e.g. Avahi owning UDP 5353 despite SO_REUSEPORT (SPEC §6.4).
+			// Advertisement is best-effort: e.g. Avahi may own UDP 5353 despite
+			// SO_REUSEPORT (in which case register statically and pass --no-advertise).
 			slog.Warn("mDNS advertisement failed, continuing without it", "error", err)
 		} else {
 			defer stopAdv()
@@ -324,6 +327,8 @@ func serveCmd(ctx context.Context) error {
 	return srv.Run(ctx, addr)
 }
 
+// activateCmd claims ownership for an identity by hand (with retake=true so
+// the current owner re-posts its takes and other hosts give them away again).
 func activateCmd(ctx context.Context) error {
 	fs := flag.NewFlagSet("activate", flag.ContinueOnError)
 	serverFlag := fs.String("server", "", "server address HOST:PORT")
@@ -360,8 +365,9 @@ func activateCmd(ctx context.Context) error {
 	}
 	resolver := discover.NewResolver(filepath.Join(stateDir, "server"))
 
-	// Try each candidate until one answers: a stale cache entry or an
-	// unroutable advertised address should not end the attempt (SPEC §5.1).
+	// Try each candidate (explicit override, cached address, then mDNS) until
+	// one answers: a stale cache entry or an unroutable advertised interface
+	// address should not abort the attempt.
 	var base string
 	var changed bool
 	var lastErr error
@@ -378,7 +384,7 @@ func activateCmd(ctx context.Context) error {
 			continue
 		}
 		base, changed = candidate, ch
-		resolver.Save(base) // the connection worked — cache the address (SPEC §5.1)
+		resolver.Save(base) // cache the working address for future invocations
 		break
 	}
 	if base == "" {
@@ -455,7 +461,7 @@ func connectCmd(ctx context.Context) error {
 	if err := parseArgs(fs, os.Args[2:]); err != nil {
 		return err
 	}
-	// The commands are argv slices, never shell strings (SPEC §9).
+	// Validate declarations and split commands into argv slices (never shell strings).
 	wiring, err := validateConnect(fs, flags)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
@@ -466,9 +472,10 @@ func connectCmd(ctx context.Context) error {
 		return err
 	}
 
-	// The Linux desktop has no guards: NewGuard there ignores its arguments
-	// and is always ok (SPEC §6.1-6.2). On macOS it lists the monitors
-	// through screen, which platform cannot import.
+	// On Linux NewGuard ignores its arguments and is always ok (an always-on
+	// desktop has no power/dock guards). On macOS it checks AC power and
+	// external display presence via screen.DisplayNames, injected here because
+	// platform is a leaf package and cannot import screen.
 	guard := platform.NewGuard(flags.displayMatch, flags.noGuards, screen.DisplayNames)
 
 	if !wiring.takes {
@@ -539,14 +546,14 @@ type wiring struct {
 	takes bool
 }
 
-// validateConnect is what connect and the service-install validator both
-// apply once the flags are parsed (SPEC §5.4, §5.7): no stray positional
-// arguments — the old trailing `-- CMD` form gets a pointer to -D —, a
-// --trigger list of declared names, declarations that parse
-// with names unique within their kind, and the
-// built-in take commands used consistently: only in -A, with no argument, and
-// each with the declarations it posts. `--declare-hid` without take-hid is
-// fine: this host still gives the device away.
+// validateConnect enforces connect's semantic rules once flags have parsed
+// (shared by connectCmd and service install/print): reject stray positional
+// arguments (pointing users of the old trailing `-- CMD` form to -A/-D),
+// require --trigger naming declared HID devices, parse --declare-screen and
+// --declare-hid with unique names per kind, and verify built-in take commands
+// are used only in -A, with no arguments, and paired with matching
+// declarations. `--declare-hid` without take-hid is allowed: this host still
+// watches the device or gives it away.
 func validateConnect(fs *flag.FlagSet, v *connectFlags) (wiring, error) {
 	var w wiring
 	if args := fs.Args(); len(args) > 0 {
@@ -556,29 +563,29 @@ func validateConnect(fs *flag.FlagSet, v *connectFlags) (wiring, error) {
 		return w, fmt.Errorf("connect: --trigger is required (run `%s detect` to list candidates)", platform.ProgName)
 	}
 
-	seen := map[string]bool{}
+	seenScreens := map[string]bool{}
 	for _, argv := range v.declareScreen.argv {
 		d, err := screen.ParseDeclaration(argv)
 		if err != nil {
 			return w, fmt.Errorf("connect: --declare-screen: %w", err)
 		}
 		key := strings.ToLower(d.Name)
-		if seen[key] {
+		if seenScreens[key] {
 			return w, fmt.Errorf("connect: --declare-screen: the monitor %q is declared twice", d.Name)
 		}
-		seen[key] = true
+		seenScreens[key] = true
 		w.screens = append(w.screens, d)
 	}
-	seen = map[string]bool{}
+	seenHIDs := map[string]bool{}
 	for _, argv := range v.declareHID.argv {
 		d, err := hidpp.ParseDeclaration(argv)
 		if err != nil {
 			return w, fmt.Errorf("connect: --declare-hid: %w", err)
 		}
-		if seen[d.Name] {
+		if seenHIDs[d.Name] {
 			return w, fmt.Errorf("connect: --declare-hid: the device %q is declared twice", d.Name)
 		}
-		seen[d.Name] = true
+		seenHIDs[d.Name] = true
 		w.hids = append(w.hids, d)
 	}
 	named := make(map[string]hidpp.Target, len(w.hids))
@@ -646,10 +653,10 @@ func (c *commandList) Set(v string) error {
 }
 
 // splitCommand splits one command string into its argv: whitespace separates
-// words; single quotes keep everything literal, double quotes keep it too bar
-// \" and \\, and a backslash outside quotes escapes the next character. There
-// is no expansion of any kind — no variables, globs, substitution or
-// operators — so the result is exactly what is exec'd (SPEC §9).
+// words; single quotes keep everything literal, double quotes keep everything
+// literal except \" and \\, and a backslash outside quotes escapes the next
+// character. No shell expansion occurs (no variables, globs, command
+// substitution, or operators), so the resulting slice is exec'd verbatim.
 func splitCommand(s string) ([]string, error) {
 	var argv []string
 	var cur strings.Builder

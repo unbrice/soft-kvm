@@ -2,8 +2,19 @@
 //
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-// server.go: the coordinator HTTP service (SPEC §6.4, §7, §11.1).
+// server.go: coordinator HTTP API, ownership state, liveness, and long-poll.
 
+// Package server implements the soft-kvm coordinator HTTPS service.
+//
+// The coordinator owns the shared ownership bit (owner, epoch,
+// activation counter, and per-resource assignments) and exposes five endpoints
+// over mutual TLS derived from SOFTKVM_TOKEN:
+//
+//   - POST /claim/{id}[?force=true&retake=true]: claim ownership or re-trigger takes
+//   - POST /take/{id}: record screen/HID assignments for the current owner and activation
+//   - POST /arrived/{id}: mark a HID assignment as linked on its assignee
+//   - GET  /state: return the full ServerState snapshot
+//   - GET  /wait?epoch=N&id=<me>: long-poll until epoch changes (200) or times out (204)
 package server
 
 import (
@@ -30,32 +41,37 @@ import (
 	"github.com/unbrice/soft-kvm/state"
 )
 
+// validID matches valid host identifiers accepted in path parameters.
 var validID = regexp.MustCompile(`^[A-Za-z0-9._-]{1,64}$`)
 
-// DefaultWaitTimeout is how long /wait blocks before returning 204. It must be
-// smaller than the client's internal /wait timeout.
+// DefaultWaitTimeout is how long GET /wait blocks before returning 204 No
+// Content. It must be smaller than the client's WaitClientTimeout so the server
+// times out cleanly before the client aborts the connection.
 const DefaultWaitTimeout = 50 * time.Second
 
-// LiveGraceTime is how long a host stays live after its last /wait closed.
-// Every wake and every 204 closes the long-poll, and the agent re-opens it one
-// /state round trip later: without the grace the loser reads /state inside the
-// winner's gap and refuses to switch (SPEC §4.3).
+// LiveGraceTime is how long a host stays marked live after its last /wait
+// closed. Every wake and every 204 closes the long-poll, and the agent re-opens
+// it one /state round trip later: without this grace window, another host
+// reading /state during the assignee's gap would see it offline and refuse to
+// give away its assignments.
 const LiveGraceTime = 30 * time.Second
 
-// MaxTakes bounds the takes of one POST /take (SPEC §7).
+// MaxTakes bounds the number of takes accepted in a single POST /take request.
 const MaxTakes = 16
 
-// maxBody bounds a request body: sixteen takes are a few KB at most.
+// maxBody bounds JSON request bodies: MaxTakes entries are a few KiB at most.
 const maxBody = 64 << 10
 
-// maxNameRunes bounds an assignment's name (SPEC §7).
+// maxNameRunes bounds the length (in Unicode runes) of an assignment's name.
 const maxNameRunes = 64
 
-// validInput is a screen take's VCP:SRC=VAL: three hex bytes (SPEC §5.6).
+// validInput matches a screen take's VCP:SRC=VAL wire encoding: three hex bytes
+// for the DDC/CI VCP feature code, I2C source address, and input value.
 var validInput = regexp.MustCompile(`^[0-9A-Fa-f]{2}:[0-9A-Fa-f]{2}=[0-9A-Fa-f]{2}$`)
 
-// Server carries the display bit and the assignments, and serves the /claim
-// /take /arrived /state /wait API.
+// Server owns the coordinator's ownership state, resource assignments, and
+// agent liveness, and serves the /claim, /take, /arrived, /state, and /wait
+// HTTP API.
 type Server struct {
 	mu         sync.Mutex
 	token      string
@@ -64,19 +80,22 @@ type Server struct {
 	epoch      int64
 	since      time.Time
 	activation int64
-	// assignments is the last take per (kind, name), with the activation it was
-	// taken under.
+	// assignments is the last take per (kind, name), paired with the activation
+	// under which it was taken.
 	assignments map[state.AssignmentKey]state.StoredAssignment
+	// serverID is a random UUID regenerated on every process start so clients
+	// can distinguish a coordinator restart from an ownership change.
 	serverID    string
 	waiters     map[string]int
 	lastWait    map[string]time.Time // when each host's last /wait closed
-	broadcast   chan struct{}
+	broadcast   chan struct{}        // closed and replaced under mu on every state change
 	waitTimeout time.Duration
 }
 
-// NewServer loads the persisted ownerState from statePath. A missing file is
-// a fresh server (owner="", epoch=0); a corrupt one logs a warning and starts
-// fresh the same way (SPEC §6.4).
+// NewServer loads persisted coordinator state from statePath. A missing file
+// starts a fresh server (owner="", epoch=0); a corrupt or truncated file logs a
+// warning and starts fresh the same way so a power cut cannot crash-loop the
+// service.
 func NewServer(statePath, token string) *Server {
 	var persisted state.OwnerState
 	if err := state.Load(statePath, &persisted); err != nil {
@@ -98,8 +117,8 @@ func NewServer(statePath, token string) *Server {
 		broadcast:   make(chan struct{}),
 		waitTimeout: DefaultWaitTimeout,
 	}
-	for _, h := range persisted.Assignments {
-		s.assignments[h.Key()] = h
+	for _, a := range persisted.Assignments {
+		s.assignments[a.Key()] = a
 	}
 	return s
 }
@@ -183,10 +202,10 @@ func newUUID() string {
 	)
 }
 
-// Handler returns the http.Handler for the service endpoints. Authentication is
-// mutual TLS: the server only accepts a client certificate signed by the
-// secret-derived CA, and clients pin the secret-derived server identity (SPEC
-// §7, §9).
+// Handler returns the http.Handler for the coordinator endpoints.
+// Authentication is mutual TLS: the server only accepts a client certificate
+// signed by the secret-derived CA, and clients pin the secret-derived server
+// identity.
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /claim/{id}", s.handleClaim)
@@ -197,10 +216,11 @@ func (s *Server) Handler() http.Handler {
 	return mux
 }
 
-// handleClaim implements POST /claim/{id} (SPEC §7). A change of owner bumps
-// the activation and the epoch; so does ?retake=true on an unchanged owner,
-// which is how `activate` makes the owner take again. Either needs a live
-// agent unless ?force=true.
+// handleClaim implements POST /claim/{id}. It is idempotent when id already
+// owns unless ?retake=true is set (used by `activate` to make the current owner
+// re-post its takes). Any change of owner or retake increments activation and
+// epoch, persists state, and wakes waiters. Either requires a live agent for id
+// unless ?force=true is passed.
 func (s *Server) handleClaim(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	if !validID.MatchString(id) {
@@ -251,9 +271,13 @@ type takeRequest struct {
 	Takes      []state.Take `json:"takes"`
 }
 
-// handleTake implements POST /take/{id} (SPEC §7): the owner, under the
-// activation its ownership dates from, asks that named screens and devices
-// come to it.
+// handleTake implements POST /take/{id}: only the current owner acting under
+// the current activation may record takes, returning 409 Conflict otherwise so
+// a slow activation from a previous owner cannot pull resources back after a
+// flip. Identical takes under the same activation are no-ops (restarted agents
+// re-post for free); any new or changed take replaces the assignment with seq
+// set to the next epoch, updates prev on assignee change, and wakes waiters
+// once for the whole batch.
 func (s *Server) handleTake(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	if !validID.MatchString(id) {
@@ -289,20 +313,20 @@ func (s *Server) handleTake(w http.ResponseWriter, r *http.Request) {
 			old.Activation == req.Activation {
 			continue
 		}
-		h := state.Assignment{
+		a := state.Assignment{
 			Kind: t.Kind, Name: t.Name, Assignee: id, Seq: state.Seq(next),
 			Input: input, Channel: t.Channel, Arrived: t.Arrived && t.Kind == state.KindHID,
 		}
 		if held {
-			h.Prev = old.Prev
+			a.Prev = old.Prev
 			if old.Assignee != id {
-				h.Prev = old.Assignee
+				a.Prev = old.Assignee
 			}
 		}
-		s.assignments[t.Key()] = state.StoredAssignment{Assignment: h, Activation: req.Activation}
+		s.assignments[t.Key()] = state.StoredAssignment{Assignment: a, Activation: req.Activation}
 		changed = true
-		slog.Info("take recorded", "kind", h.Kind, "name", h.Name, "assignee", id,
-			"prev", h.Prev, "seq", h.Seq, "input", h.Input, "channel", h.Channel, "arrived", h.Arrived)
+		slog.Info("take recorded", "kind", a.Kind, "name", a.Name, "assignee", id,
+			"prev", a.Prev, "seq", a.Seq, "input", a.Input, "channel", a.Channel, "arrived", a.Arrived)
 	}
 	s.bumpLocked(changed)
 	maybeWriteJSON(w, map[string]any{"epoch": s.epoch, "changed": changed})
@@ -313,10 +337,10 @@ type arrivedRequest struct {
 	Arrivals []state.Arrival `json:"arrivals"`
 }
 
-// handleArrived implements POST /arrived/{id} (SPEC §7): the assignee reports
-// that a device it took is linked to it. An arrival that does not match a
-// current assignment of this assignee is ignored: it answers a take that has
-// since been replaced.
+// handleArrived implements POST /arrived/{id}: the assignee reports that a
+// device it took is linked locally. An arrival that does not match a current,
+// un-arrived assignment of this assignee at the exact seq is ignored (e.g. it
+// answers a take that has since been superseded).
 func (s *Server) handleArrived(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	if !validID.MatchString(id) {
@@ -333,16 +357,16 @@ func (s *Server) handleArrived(w http.ResponseWriter, r *http.Request) {
 	defer s.mu.Unlock()
 
 	changed := false
-	for _, a := range req.Arrivals {
-		key := state.AssignmentKey{Kind: a.Kind, Name: a.Name}
-		h, ok := s.assignments[key]
-		if !ok || h.Assignee != id || h.Seq != a.Seq || h.Arrived {
+	for _, arr := range req.Arrivals {
+		key := state.AssignmentKey{Kind: arr.Kind, Name: arr.Name}
+		a, ok := s.assignments[key]
+		if !ok || a.Assignee != id || a.Seq != arr.Seq || a.Arrived {
 			continue
 		}
-		h.Arrived = true
-		s.assignments[key] = h
+		a.Arrived = true
+		s.assignments[key] = a
 		changed = true
-		slog.Info("arrived", "kind", h.Kind, "name", h.Name, "assignee", id, "seq", h.Seq)
+		slog.Info("arrived", "kind", a.Kind, "name", a.Name, "assignee", id, "seq", a.Seq)
 	}
 	s.bumpLocked(changed)
 	maybeWriteJSON(w, map[string]any{"epoch": s.epoch, "changed": changed})
@@ -359,8 +383,10 @@ func (s *Server) bumpLocked(changed bool) {
 	s.wake()
 }
 
-// validateTakes checks the shape of a take request, not its meaning: which
-// VCP:SRC pairs are safe to write is the writer's check (SPEC §5.6, §7).
+// validateTakes checks the wire shape of a POST /take payload, not hardware
+// safety policy: which VCP:SRC pairs are permitted to write (Input Source vs.
+// dangerous VCP codes like factory reset or power) is enforced by each host's
+// screen writer.
 func validateTakes(takes []state.Take) error {
 	if len(takes) > MaxTakes {
 		return fmt.Errorf("%d takes, at most %d", len(takes), MaxTakes)
@@ -413,7 +439,7 @@ func writeError(w http.ResponseWriter, status int, msg string) {
 	maybeWriteJSON(w, map[string]string{"error": msg})
 }
 
-// handleState implements GET /state (SPEC §7).
+// handleState implements GET /state, returning the full ServerState snapshot.
 func (s *Server) handleState(w http.ResponseWriter, r *http.Request) {
 	st := s.CurrentState()
 	maybeWriteJSON(w, st)
@@ -426,7 +452,12 @@ func (s *Server) CurrentState() state.ServerState {
 	return s.serverStateLocked()
 }
 
-// handleWait implements GET /wait?epoch=N&id=<me> (SPEC §7, §11.1).
+// handleWait implements GET /wait?epoch=N&id=<me>. If epoch already differs
+// from the server's current epoch, it responds immediately with 200
+// {owner, epoch}. Otherwise it registers id as live and blocks on the broadcast
+// channel until an epoch change (200), waitTimeout elapses (204 No Content), or
+// the request context cancels (e.g. server shutdown). When the last waiter for
+// id exits, id stays live for LiveGraceTime.
 func (s *Server) handleWait(w http.ResponseWriter, r *http.Request) {
 	epochStr := r.URL.Query().Get("epoch")
 	id := r.URL.Query().Get("id")
@@ -456,20 +487,7 @@ func (s *Server) handleWait(w http.ResponseWriter, r *http.Request) {
 	slog.Debug("wait registered", "id", id, "epoch", s.epoch)
 	s.mu.Unlock()
 
-	var once sync.Once
-	deregister := func() {
-		once.Do(func() {
-			s.mu.Lock()
-			s.waiters[id]--
-			if s.waiters[id] <= 0 {
-				delete(s.waiters, id)
-				s.lastWait[id] = time.Now()
-			}
-			slog.Debug("wait deregistered", "id", id)
-			s.mu.Unlock()
-		})
-	}
-	defer deregister()
+	defer s.deregisterWaiter(id)
 
 	timeout := s.waitTimeout
 	if timeout <= 0 {
@@ -484,6 +502,19 @@ func (s *Server) handleWait(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusNoContent)
 	case <-r.Context().Done():
 	}
+}
+
+// deregisterWaiter decrements id's active /wait count and starts its
+// LiveGraceTime window when the last /wait for id closes.
+func (s *Server) deregisterWaiter(id string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.waiters[id]--
+	if s.waiters[id] <= 0 {
+		delete(s.waiters, id)
+		s.lastWait[id] = time.Now()
+	}
+	slog.Debug("wait deregistered", "id", id)
 }
 
 // serverStateLocked returns the ServerState snapshot while s.mu is held. The
@@ -504,8 +535,8 @@ func (s *Server) serverStateLocked() state.ServerState {
 // must hold s.mu.
 func (s *Server) assignmentsLocked() []state.Assignment {
 	assignments := make([]state.Assignment, 0, len(s.assignments))
-	for _, h := range s.assignments {
-		assignments = append(assignments, h.Assignment)
+	for _, a := range s.assignments {
+		assignments = append(assignments, a.Assignment)
 	}
 	slices.SortFunc(assignments, func(a, b state.Assignment) int {
 		return cmpKeys(a.Key(), b.Key())
@@ -520,18 +551,21 @@ func cmpKeys(a, b state.AssignmentKey) int {
 	return strings.Compare(a.Name, b.Name)
 }
 
-// wake closes the current broadcast channel and replaces it.
-// Caller must hold s.mu.
+// wake broadcasts an epoch change to all active /wait handlers by closing the
+// current broadcast channel and replacing it. Closing a single channel wakes
+// every selecting waiter cleanly without per-waiter channels or sync.Cond
+// helper goroutines. Caller must hold s.mu.
 func (s *Server) wake() {
 	close(s.broadcast)
 	s.broadcast = make(chan struct{})
 }
 
 // Run serves HTTPS on addr ("[IP:]PORT") until ctx is cancelled, then shuts
-// down gracefully. The TLS identity is derived from the shared secret (SPEC
-// §9). BaseContext derives every request context from ctx so one cancel
-// releases all /wait long-polls and Shutdown returns in ms (SPEC §11.1).
-// Returns nil on ctx cancellation.
+// down gracefully. The TLS server identity and client CA are derived from the
+// shared secret. WriteTimeout is 0 so long-running /wait polls are never cut
+// off, and BaseContext ties every request context to ctx so a single cancel
+// unblocks all in-flight /wait handlers and lets Shutdown finish in
+// milliseconds. Returns nil on ctx cancellation.
 func (s *Server) Run(ctx context.Context, addr string) error {
 	tlsCfg, err := identity.ServerTLSConfig(s.token)
 	if err != nil {
@@ -580,12 +614,13 @@ func maybeWriteJSON(w http.ResponseWriter, v any) {
 	_, _ = w.Write(data)
 }
 
-// persist writes the owner bit and the assignments. A failure is logged but
-// does not block the in-memory state (SPEC §6.4).
+// persist atomically saves the ownership state and assignments to statePath. A
+// write failure is logged and does not block or revert the in-memory state.
+// Caller must hold s.mu.
 func (s *Server) persist() {
 	stored := make([]state.StoredAssignment, 0, len(s.assignments))
-	for _, h := range s.assignments {
-		stored = append(stored, h)
+	for _, a := range s.assignments {
+		stored = append(stored, a)
 	}
 	slices.SortFunc(stored, func(a, b state.StoredAssignment) int { return cmpKeys(a.Key(), b.Key()) })
 	err := state.Save(s.statePath, state.OwnerState{

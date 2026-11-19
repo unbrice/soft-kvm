@@ -2,11 +2,12 @@
 //
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-// Tests for hidpp.go. Parsing and framing are table-tested; exchanges run
-// against scripted fakes inside synctest bubbles, so silent-device paths cost
-// fake time, not real time. t.Run cannot be called from inside a bubble, so
-// the nesting is reversed: each timed subtest wraps its body in synctest.Test.
-// The I/O path itself needs hardware and is covered by the SPEC §10 checklist.
+// hidpp_test.go: unit tests for hidpp.go. Parsing and framing are table-tested;
+// exchanges run against scripted fakes inside synctest bubbles, so
+// silent-device paths cost fake time, not real time. t.Run cannot be called
+// from inside a bubble, so the nesting is reversed: each timed subtest wraps
+// its body in synctest.Test. The real HID I/O path needs physical hardware and
+// is verified by manual hardware integration testing.
 
 package hidpp
 
@@ -227,11 +228,12 @@ func TestPairingName(t *testing.T) {
 	}
 }
 
-// device would answer, and read returns one queued report — waking a parked
+// reportQueue fakes a device's incoming report stream: fakes push reports the
+// device would answer, and Read returns one queued report — waking a parked
 // read, as a real report does — or parks until ctx is done. A parked read on
-// an empty queue is a silent device; inside a synctest bubble that costs fake
-// time only. The buffer is 1 because conn.request always reads between
-// writes, so at most one reply is ever in flight.
+// an empty queue models a silent device; inside a synctest bubble that costs
+// fake time only. The channel is buffered (capacity 8) so fakes can pre-queue
+// background noise or flush multiple buffered wake replies without blocking.
 type reportQueue struct{ ch chan []byte }
 
 func (q *reportQueue) push(report []byte) {
@@ -356,12 +358,13 @@ func TestRequest(t *testing.T) {
 	})
 }
 
-// emuConn emulates a HID++ device tree well enough to exercise resolveKind:
-// a directly attached device and/or occupied receiver pairing slots, each
-// with a kind and a changeHost capability. Unknown device indexes and
-// requests queue no reply — the read parks on the context, which a synctest
-// bubble resolves in fake time. When slots is set, 0xFF also answers HID++
-// 1.0 pairing-table register reads from its local "flash".
+// emuConn emulates a HID++ device tree well enough to exercise moveTo and
+// receiver/direct exchanges: a directly attached device and/or occupied
+// receiver pairing slots, each with a kind and a changeHost capability.
+// Unknown device indexes and requests queue no reply — the read parks on the
+// context, which a synctest bubble resolves in fake time. When slots is set,
+// 0xFF also answers HID++ 1.0 pairing-table register reads from its local
+// "flash".
 type emuConn struct {
 	reportQueue
 	writes [][]byte

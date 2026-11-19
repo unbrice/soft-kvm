@@ -2,9 +2,10 @@
 //
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-// hint_linux.go: the permission remediation for Linux. hidraw nodes are
-// root-only by default; the HID++ scan and giving a device away open them
-// O_RDWR (SPEC §6.1).
+// hint_linux.go: the permission remediation hint for Linux. Passive netlink
+// uevent watching needs no extra permissions, but /dev/hidraw* nodes are
+// root-only by default and the HID++ probe, arrival checks, and changeHost
+// sends open them O_RDWR.
 
 package detect
 

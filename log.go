@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-// log.go: the terminal log format (SPEC §5).
+// log.go: human-readable terminal slog.Handler.
 
 package main
 

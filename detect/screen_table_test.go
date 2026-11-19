@@ -2,8 +2,9 @@
 //
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-// screen_table_test.go: the screen declaration for a monitor whose brand maps
-// to a vendor table (SPEC §5.6).
+// screen_table_test.go: tests for detect's monitor notes and --declare-screen
+// suggestions when a monitor's EDID manufacturer maps to a vendor-specific VCP
+// mapping table (e.g. GSM → lg) instead of the standard MCCS table.
 
 package detect
 

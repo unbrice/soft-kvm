@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-// Per-OS flag defaults for connect (SPEC §5.4) — macOS column.
+// defaults_darwin.go: macOS flag defaults and state directory for connect.
 
 package platform
 
@@ -12,11 +12,16 @@ import (
 )
 
 const (
-	DefaultID        = "mac"
+	// DefaultID is the default host identity for `connect --id` on macOS.
+	DefaultID = "mac"
+	// DefaultNotifyCmd is the default `--notify-cmd` command run on macOS when
+	// giving an assignment away still fails after all retries.
 	DefaultNotifyCmd = `osascript -e 'display notification "Handover failed: switch by hand" with title "soft-kvm"'`
 )
 
-// StateDir is ~/Library/Application Support/soft-kvm (SPEC §4.3).
+// StateDir returns the per-host state directory on macOS
+// (~/Library/Application Support/soft-kvm), which holds agent.json and the
+// server discovery cache.
 func StateDir() (string, error) {
 	home, err := os.UserHomeDir()
 	if err != nil {

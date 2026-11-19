@@ -2,10 +2,12 @@
 //
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-// detect.go: HID device enumeration, --trigger suggestions and the
-// --declare-hid and --declare-screen declarations that complete the connect
-// line (SPEC §5.5, §5.6, §6.1).
+// detect.go: HID device enumeration, monitor probing, --trigger suggestions,
+// and --declare-hid / --declare-screen generation for the connect subcommand.
 
+// Package detect enumerates local HID devices and monitors to suggest
+// soft-kvm connect wiring, and implements the combined HID and Logitech
+// receiver attach/detach trigger detector used by the connect agent.
 package detect
 
 import (
@@ -120,16 +122,17 @@ const (
 	channelPlaceholder = "host=N"
 )
 
-// screenDecl is one --declare-screen candidate (SPEC §5.6).
+// screenDecl is one --declare-screen 'NAME INPUT [TABLE]' candidate mapping a
+// monitor's EDID name to this host's port alias and optional vendor VCP table.
 type screenDecl struct {
 	name  string // the monitor's EDID name
 	input string // this host's port alias, or inputPlaceholder
 	table string // "" for the standard table
 }
 
-// words are the declaration's words, as connect splits the flag's value. The
-// name is quoted: connect's splitter reads double quotes the way strconv
-// writes them for a printable name, with only \" and \\ escaped (SPEC §5.4).
+// words returns the declaration tokens formatted for connect's word splitter:
+// strconv.Quote escapes only \" and \\ for printable EDID names, matching
+// splitCommand's double-quote rules.
 func (d screenDecl) words() []string {
 	w := []string{strconv.Quote(d.name), d.input}
 	if d.table != "" {
@@ -141,7 +144,9 @@ func (d screenDecl) words() []string {
 // complete reports whether the declaration holds no placeholder.
 func (d screenDecl) complete() bool { return d.input != inputPlaceholder }
 
-// hidDecl is one --declare-hid candidate (SPEC §5.5).
+// hidDecl is one --declare-hid 'NAME VID:PID[:SLOT] [host=N]' candidate
+// mapping a cross-host device name to this host's HID address and optional
+// Easy-Switch channel.
 type hidDecl struct {
 	name    string
 	target  hidpp.Target
@@ -371,10 +376,10 @@ type kindTarget struct {
 }
 
 // hidTargets lists the keyboards and mice the HID++ scan found: a receiver's
-// are declared per pairing slot — its bare VID:PID is always present, so
-// take-hid would post it as arrived and nothing would move — and a device
-// attached on its own by its VID:PID (SPEC §5.5). Kernel shadows are left
-// out: their receiver names them.
+// peripherals are declared per pairing slot (1-6) — a receiver's bare VID:PID
+// is always present, so take-hid would mark it as already arrived and nothing
+// would move — while a standalone peripheral is declared by its own VID:PID.
+// Kernel shadows are left out: their receiver names them.
 func hidTargets(devices []probedDevice) []kindTarget {
 	var out []kindTarget
 	for _, dev := range devices {
@@ -399,8 +404,9 @@ func hidTargets(devices []probedDevice) []kindTarget {
 const channelBudget = 3 * time.Second
 
 // readChannels reads the Easy-Switch channel this host occupies on each
-// device linked to it. A device that is not linked is left out: no other host
-// can derive its channel, and detect cannot ask it (SPEC §5.5).
+// device currently linked here. Unlinked devices are skipped: HID++ changeHost
+// only reports the active host's channel, so no host can ask or derive a
+// peer's channel while the device is linked elsewhere.
 func readChannels(ctx context.Context, devices []probedDevice) map[hidpp.Target]uint8 {
 	linked := map[hidpp.Target]bool{}
 	for _, dev := range devices {
@@ -589,13 +595,11 @@ func enumerateHIDDevices(ctx context.Context) ([]*hidDevice, error) {
 		devices = append(devices, dev)
 	}
 	slices.SortFunc(devices, func(a, b *hidDevice) int {
-		if c := cmp.Compare(a.key.vid, b.key.vid); c != 0 {
-			return c
-		}
-		if c := cmp.Compare(a.key.pid, b.key.pid); c != 0 {
-			return c
-		}
-		return strings.Compare(a.key.serial, b.key.serial)
+		return cmp.Or(
+			cmp.Compare(a.key.vid, b.key.vid),
+			cmp.Compare(a.key.pid, b.key.pid),
+			cmp.Compare(a.key.serial, b.key.serial),
+		)
 	})
 	return devices, nil
 }
@@ -739,9 +743,9 @@ func (d probedDevice) isTrigger() bool {
 		return len(d.triggerSlots()) > 0
 	}
 	// A receiver-paired node is not a trigger of its own: hid-logitech-dj
-	// keeps it alive for as long as the *pairing* lasts, so it never attaches
-	// or detaches when the device moves between hosts (SPEC §6.1). The
-	// receiver's link notification is the signal instead.
+	// keeps it alive for as long as the pairing lasts, so Easy-Switch link
+	// changes never cause it to attach or detach. The receiver's 0x41 link
+	// notification is the signal instead.
 	if d.shadow {
 		return false
 	}
@@ -1007,9 +1011,19 @@ func (d *hidDevice) name() string {
 	}
 }
 
+// USB HID Usage Tables constants used to classify device interfaces.
+const (
+	usagePageGenericDesktop = 0x01
+	usagePageConsumer       = 0x0C
+
+	usageMouse           = 0x02
+	usageKeyboard        = 0x06
+	usageConsumerControl = 0x01
+)
+
 func (d *hidDevice) hasKeyboard() bool {
 	for _, u := range d.interfaces {
-		if u.usagePage == 0x01 && u.usage == 0x06 {
+		if u.usagePage == usagePageGenericDesktop && u.usage == usageKeyboard {
 			return true
 		}
 	}
@@ -1028,16 +1042,16 @@ func (d *hidDevice) shouldProbe() bool {
 }
 
 func usageName(usagePage, usage uint16) string {
-	if usagePage == 0x01 && usage == 0x06 {
+	switch {
+	case usagePage == usagePageGenericDesktop && usage == usageKeyboard:
 		return "keyboard"
-	}
-	if usagePage == 0x01 && usage == 0x02 {
+	case usagePage == usagePageGenericDesktop && usage == usageMouse:
 		return "mouse"
-	}
-	if usagePage == 0x0C && usage == 0x01 {
+	case usagePage == usagePageConsumer && usage == usageConsumerControl:
 		return "consumer"
+	default:
+		return "raw"
 	}
-	return "raw"
 }
 
 func vidpidString(vid, pid uint16) string {

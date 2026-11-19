@@ -2,9 +2,9 @@
 //
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-// hint_darwin.go: the permission remediation for macOS. Enumeration needs no
-// grant, but opening a keyboard or mouse HID node for the HID++ write is
-// TCC-gated on Input Monitoring (SPEC §6.2).
+// hint_darwin.go: the permission remediation hint for macOS. HID enumeration
+// and attach callbacks need no TCC grant, but opening a keyboard or mouse HID
+// node to send HID++ reports is gated on Input Monitoring permission.
 
 package detect
 

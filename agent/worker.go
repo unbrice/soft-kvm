@@ -2,8 +2,8 @@
 //
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-// worker.go: the worker that carries out decisions — commands, assignments and
-// the notification (SPEC §4.3, §5.5, §5.6, §11.1).
+// worker.go: the run-level worker that carries out decisions — activation and
+// deactivation commands, screen/HID give-aways, and failure notifications.
 
 package agent
 
@@ -111,8 +111,8 @@ func (a *agent) post(ctx context.Context, o model.Observation) {
 	}
 }
 
-// bounded runs fn under --switch-timeout and distinguishes a hung child from a
-// spontaneous failure.
+// bounded runs fn under --switch-timeout and wraps deadline expiry with
+// errSwitchTimeout so logs distinguish a timeout from a spontaneous failure.
 func (a *agent) bounded(ctx context.Context, fn func(context.Context) error) error {
 	sctx, cancel := context.WithTimeout(ctx, a.cfg.switchTimeoutOrDefault())
 	err := fn(sctx)
@@ -188,8 +188,8 @@ func (a *agent) runCommands(ctx context.Context, cmds []model.Command) {
 	a.post(ctx, model.Observation{Ran: &model.CommandsRun{Results: results}})
 }
 
-// screenTakes is what take-screen posts: for each declaration, the write that
-// selects this host's input (SPEC §5.6).
+// screenTakes builds the take-screen payload: one screen take per local
+// declaration carrying the VCP:SRC=VAL write that selects this host's input.
 func (a *agent) screenTakes() []state.Take {
 	takes := make([]state.Take, len(a.cfg.Screens))
 	for i, d := range a.cfg.Screens {
@@ -198,10 +198,11 @@ func (a *agent) screenTakes() []state.Take {
 	return takes
 }
 
-// hidTakes is what take-hid posts: for each declaration with a channel, the
-// channel this host occupies and whether the device is linked here already. A
-// presence check that fails or times out reads as absent — the arrival watcher
-// reports it later (SPEC §4.3).
+// hidTakes builds the take-hid payload: for each local declaration with an
+// Easy-Switch channel (host=N), reports the channel and whether the device is
+// already linked here so other hosts skip giving away a device that already
+// moved. A presence probe that fails or exceeds hidTakeProbeTimeout reads as
+// absent, and the arrival watcher reports it once it links.
 func (a *agent) hidTakes(ctx context.Context) []state.Take {
 	var takes []state.Take
 	for _, d := range a.cfg.HIDs {
@@ -291,10 +292,12 @@ func (a *agent) writeQueue(h state.Assignment) string {
 	return h.Key().String()
 }
 
-// giveAwayAssignment moves one thing on this host to its assignee: a screen is
-// written to the monitor of that name, a device is sent to the assignee's
-// channel. A host with nothing of that name, or the device not linked here, has
-// nothing to move and returns model.ErrNotHere (SPEC §4.3).
+// giveAwayAssignment moves one assigned screen or device on this host to its
+// assignee: a screen assignment writes its VCP:SRC=VAL to the named monitor,
+// and a HID assignment sends the declared device to the assignee's channel. If
+// this host has no monitor of that name, no declaration for that device, or
+// the device is not linked here, there is nothing to move and model.ErrNotHere
+// is returned (neither a failure nor counted toward rate limits).
 func (a *agent) giveAwayAssignment(ctx context.Context, h state.Assignment) error {
 	start := time.Now()
 	var err error

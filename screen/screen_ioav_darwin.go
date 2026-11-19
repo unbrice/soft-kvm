@@ -2,9 +2,8 @@
 //
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-// screen_ioav_darwin.go: DDC/CI over IOKit's IOAVService, the private I²C
-// channel Apple Silicon gives an external display, reached through purego so
-// the binary stays cgo-free (SPEC §5.6).
+// screen_ioav_darwin.go: Apple Silicon DDC/CI over IOKit's private IOAVService
+// I²C interface, bound dynamically via purego to keep the binary cgo-free.
 
 package screen
 
@@ -19,7 +18,24 @@ import (
 	"github.com/ebitengine/purego"
 )
 
-const cfStringEncodingUTF8 = 0x08000100
+const (
+	// kCFStringEncodingUTF8 from CoreFoundation's CFString.h.
+	cfStringEncodingUTF8 = 0x08000100
+
+	// Apple Silicon DDC tools (m1ddc, BetterDisplay) send each DDC/CI frame
+	// twice with a short pause because a lone request can draw only a null reply.
+	ioavWriteAttempts = 2
+	ioavWriteDelay    = 10 * time.Millisecond
+
+	// ddcDelay covers DDC/CI bus pacing: at least 40 ms before reading a reply
+	// and 50 ms after a write before the next message.
+	ddcDelay = 50 * time.Millisecond
+
+	// getTries is how often getVCP retries before treating the monitor as
+	// silent. DDC/CI lets a busy monitor send a null reply, and ddcutil retries
+	// those so a single null reply is not mistaken for an inactive input.
+	getTries = 3
+)
 
 // The CoreFoundation and IOKit calls, bound on first use by loadIOKit.
 var (
@@ -92,7 +108,8 @@ func externalServices() ([]avService, error) {
 		return nil, err
 	}
 	var it uint32
-	// IOServiceGetMatchingServices takes the matching dictionary's reference.
+	// mainPort 0 is kIOMainPortDefault; IOServiceGetMatchingServices consumes
+	// the reference to the matching dictionary returned by IOServiceMatching.
 	if kr := ioServiceGetMatchingServices(0, ioServiceMatching("DCPAVServiceProxy"), &it); kr != 0 {
 		return nil, fmt.Errorf("IOServiceGetMatchingServices: %#x", uint32(kr))
 	}
@@ -130,13 +147,12 @@ func registryString(entry uint32, key uintptr) string {
 
 func (s avService) close() { cfRelease(uintptr(s)) }
 
-// write sends msg from src, twice, 10 ms apart, as every Apple Silicon DDC
-// tool does: here, a lone Get VCP request drew only a null reply. One send
-// that goes through is enough.
+// write sends msg from src twice, spaced by ioavWriteDelay. One send that goes
+// through is enough.
 func (s avService) write(ctx context.Context, src uint8, msg []byte) error {
 	sent, r := false, int32(0)
-	for range 2 {
-		if err := sleep(ctx, 10*time.Millisecond); err != nil {
+	for range ioavWriteAttempts {
+		if err := sleep(ctx, ioavWriteDelay); err != nil {
 			return err
 		}
 		if r = ioAVServiceWriteI2C(uintptr(s), ddcAddr, uint32(src), &msg[0], uint32(len(msg))); r == 0 {
@@ -156,9 +172,9 @@ func (s avService) read(chip, offset uint32, buf []byte) error {
 	return nil
 }
 
-// edid reads the display's EDID base block.
+// edid reads the display's 128-byte EDID base block.
 func (s avService) edid() ([]byte, error) {
-	buf := make([]byte, 128)
+	buf := make([]byte, edidBlockSize)
 	return buf, s.read(edidAddr, 0, buf)
 }
 
@@ -167,11 +183,6 @@ func (s avService) edid() ([]byte, error) {
 func (s avService) setVCP(ctx context.Context, src, vcp uint8, value uint16) error {
 	return s.write(ctx, src, setVCPRequest(src, vcp, value))
 }
-
-// getTries is how often getVCP asks before the monitor counts as silent.
-// DDC/CI lets a busy monitor send a null reply too, and ddcutil retries
-// those: one taken at first sight is a false receipt.
-const getTries = 3
 
 // getVCP reads vcp's current value. A failed exchange or an empty reply
 // wraps errNoReply: the monitor no longer answers on this input.
@@ -204,16 +215,12 @@ func (s avService) exchange(ctx context.Context, vcp uint8) (uint16, error) {
 	if err := sleep(ctx, ddcDelay); err != nil {
 		return 0, err
 	}
-	reply := make([]byte, 11)
+	reply := make([]byte, ddcVCPReplySize)
 	if err := s.read(ddcAddr, ddcHost, reply); err != nil {
 		return 0, errors.Join(errNoReply, err)
 	}
 	return parseVCPReply(reply, vcp)
 }
-
-// ddcDelay covers what DDC/CI asks of the host: 40 ms before reading a
-// reply, 50 ms after a write before the next message.
-const ddcDelay = 50 * time.Millisecond
 
 // sleep waits d unless ctx ends first.
 func sleep(ctx context.Context, d time.Duration) error {

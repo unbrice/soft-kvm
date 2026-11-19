@@ -2,8 +2,10 @@
 //
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-// client.go: HTTP client for the coordinator service (SPEC §5.3, §7, §11.2).
+// client.go: mTLS HTTP client for the coordinator service.
 
+// Package client speaks the coordinator HTTPS API using mutual TLS identities
+// derived from SOFTKVM_TOKEN.
 package client
 
 import (
@@ -22,39 +24,50 @@ import (
 	"github.com/unbrice/soft-kvm/state"
 )
 
-// ErrNoLiveAgent is returned by Claim when the server reports the target host
-// has no live agent and the claim was not forced.
-var ErrNoLiveAgent = errors.New("no live agent")
+const (
+	// requestTimeout bounds short coordinator RPCs (/claim, /take, /arrived, /state).
+	requestTimeout = 5 * time.Second
+
+	// WaitClientTimeout is the internal timeout for GET /wait. It must exceed
+	// the server's long-poll timeout (50 s) so the server returns 204 cleanly
+	// before the client aborts the connection.
+	WaitClientTimeout = 60 * time.Second
+)
+
+var (
+	// ErrNoLiveAgent is returned by Claim when the server reports the target
+	// host has no live agent and the claim was not forced (e.g. `activate`
+	// without --force).
+	ErrNoLiveAgent = errors.New("no live agent")
+
+	// ErrNotOwner is returned by Take when the server rejects it with 409
+	// Conflict because the sender is not the current owner or its activation
+	// has been superseded by a newer ownership change.
+	ErrNotOwner = errors.New("not the owner under this activation")
+)
 
 // Client speaks the coordinator HTTP API.
 type Client struct {
-	token  string
 	client *http.Client
 }
 
-// NewClient returns a client that authenticates with token and trusts exactly
-// the TLS identity derived from it (SPEC §9).
+// NewClient returns a client that authenticates via mutual TLS using the
+// client certificate and CA trust root deterministically derived from token.
 func NewClient(token string) (*Client, error) {
 	tlsCfg, err := identity.ClientTLSConfig(token)
 	if err != nil {
 		return nil, fmt.Errorf("derive TLS identity: %w", err)
 	}
 	return &Client{
-		token:  token,
 		client: &http.Client{Transport: &http.Transport{TLSClientConfig: tlsCfg}},
 	}, nil
 }
 
-// ErrNotOwner is returned by Take when the server refuses it: the sender is
-// not the owner, or the activation it took under is no longer the current one
-// (SPEC §4.3).
-var ErrNotOwner = errors.New("not the owner under this activation")
-
-// Claim POSTs /claim/<id> (?force=true when force, ?retake=true when retake).
-// It returns whether the server's owner or activation changed. A 400 whose
-// body reports no live agent becomes ErrNoLiveAgent (SPEC §5.3: activate needs
-// --force). Any other non-2xx returns an error that includes the response
-// body.
+// Claim POSTs /claim/<id> (?force=true when force, ?retake=true when retake)
+// and returns whether the server's owner or activation changed. A 400 whose
+// body reports no live agent becomes ErrNoLiveAgent (manual activation needs
+// --force to override). Any other non-200 status returns an error that
+// includes the response body.
 func (c *Client) Claim(ctx context.Context, base, id string, force, retake bool) (bool, error) {
 	u := "https://" + base + "/claim/" + id
 	var q []string
@@ -67,7 +80,7 @@ func (c *Client) Claim(ctx context.Context, base, id string, force, retake bool)
 	if len(q) > 0 {
 		u += "?" + strings.Join(q, "&")
 	}
-	status, body, err := c.request(ctx, http.MethodPost, u, nil, 5*time.Second)
+	status, body, err := c.request(ctx, http.MethodPost, u, nil, requestTimeout)
 	if err != nil {
 		return false, err
 	}
@@ -88,7 +101,7 @@ func (c *Client) Claim(ctx context.Context, base, id string, force, retake bool)
 }
 
 // Take POSTs /take/<id>: the owner, under activation, asks that the named
-// screens and devices come to it. It returns ErrNotOwner on a 409.
+// screens and devices come to it. It returns ErrNotOwner on a 409 Conflict.
 func (c *Client) Take(ctx context.Context, base, id string, activation int64, takes []state.Take) error {
 	if takes == nil {
 		takes = []state.Take{}
@@ -100,8 +113,8 @@ func (c *Client) Take(ctx context.Context, base, id string, activation int64, ta
 }
 
 // Arrived POSTs /arrived/<id>: the assignee reports that the devices it took
-// are linked to it. The server ignores any arrival that no longer matches an
-// assignment.
+// are linked to it. The server ignores any arrival that no longer matches a
+// current assignment.
 func (c *Client) Arrived(ctx context.Context, base, id string, arrivals ...state.Arrival) error {
 	if arrivals == nil {
 		arrivals = []state.Arrival{}
@@ -111,14 +124,14 @@ func (c *Client) Arrived(ctx context.Context, base, id string, arrivals ...state
 	}{arrivals})
 }
 
-// postJSON POSTs v to path and maps the status: 409 is ErrNotOwner, any other
-// non-200 an error carrying the body.
+// postJSON POSTs v as JSON to path and maps the status: 409 becomes
+// ErrNotOwner, and any other non-200 returns an error carrying the body.
 func (c *Client) postJSON(ctx context.Context, path, base string, v any) error {
 	payload, err := json.Marshal(v)
 	if err != nil {
 		return err
 	}
-	status, body, err := c.request(ctx, http.MethodPost, "https://"+base+path, payload, 5*time.Second)
+	status, body, err := c.request(ctx, http.MethodPost, "https://"+base+path, payload, requestTimeout)
 	if err != nil {
 		return err
 	}
@@ -133,8 +146,8 @@ func (c *Client) postJSON(ctx context.Context, path, base string, v any) error {
 
 // State GETs /state and returns the current server state.
 func (c *Client) State(ctx context.Context, base string) (*state.ServerState, error) {
-	url := "https://" + base + "/state"
-	status, body, err := c.request(ctx, http.MethodGet, url, nil, 5*time.Second)
+	rawURL := "https://" + base + "/state"
+	status, body, err := c.request(ctx, http.MethodGet, rawURL, nil, requestTimeout)
 	if err != nil {
 		return nil, err
 	}
@@ -149,13 +162,9 @@ func (c *Client) State(ctx context.Context, base string) (*state.ServerState, er
 	return &st, nil
 }
 
-// WaitClientTimeout is the internal timeout for GET /wait. It must be larger
-// than the server's long-poll timeout so the server fires first.
-const WaitClientTimeout = 60 * time.Second
-
 // Wait GETs /wait?epoch=N&id=me. It returns woke=true on a 200 wake and
 // woke=false on a 204 timeout. The caller supplies ctx; the internal timeout is
-// WaitClientTimeout so the server fires first.
+// WaitClientTimeout so the server times out first.
 func (c *Client) Wait(ctx context.Context, base string, epoch int64, id string) (bool, error) {
 	u := fmt.Sprintf("https://%s/wait?epoch=%d&id=%s", base, epoch, url.QueryEscape(id))
 	status, body, err := c.request(ctx, http.MethodGet, u, nil, WaitClientTimeout)
@@ -171,11 +180,11 @@ func (c *Client) Wait(ctx context.Context, base string, epoch int64, id string) 
 	return true, nil
 }
 
-// request performs one request with a per-call timeout; a non-nil payload is
-// sent as a JSON body. It returns the status, the full response body, and any
-// transport-level error. TLS handshake failures are wrapped with a hint that
-// SOFTKVM_TOKEN may differ.
-func (c *Client) request(ctx context.Context, method, url string, payload []byte, timeout time.Duration) (int, []byte, error) {
+// request performs one HTTP call with a per-call timeout; a non-nil payload is
+// sent as a JSON body. It returns the status code, the full response body, and
+// any transport-level error. Errors containing "tls:" are wrapped with a hint
+// that SOFTKVM_TOKEN may differ.
+func (c *Client) request(ctx context.Context, method, rawURL string, payload []byte, timeout time.Duration) (int, []byte, error) {
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
@@ -183,7 +192,7 @@ func (c *Client) request(ctx context.Context, method, url string, payload []byte
 	if payload != nil {
 		rd = bytes.NewReader(payload)
 	}
-	req, err := http.NewRequestWithContext(ctx, method, url, rd)
+	req, err := http.NewRequestWithContext(ctx, method, rawURL, rd)
 	if err != nil {
 		return 0, nil, err
 	}
