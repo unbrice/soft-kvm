@@ -2,6 +2,9 @@
 //
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+// main_test.go: tests for CLI flag parsing, connect wiring validation, and
+// console logging.
+
 package main
 
 import (

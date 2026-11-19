@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-// term.go: is this writer a person's terminal? (SPEC §5)
+// term.go: terminal and ANSI color capability checks for CLI and log output.
 
 package platform
 

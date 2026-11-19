@@ -2,8 +2,7 @@
 //
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-// arrival.go: the arrival watcher — polls the devices this host took and
-// reports the ones that reached it (SPEC §4.3, §5.4).
+// arrival.go: polls HID devices this host took and reports arrivals.
 
 package agent
 
@@ -29,12 +28,10 @@ type arrivals struct {
 	reported map[state.AssignmentKey]state.Seq
 }
 
-// arrivalWatch polls every device whose assignment names this host as assignee,
-// is not yet arrived, and has a local declaration — every ArrivalPoll, for
-// ArrivalFor from first seeing that (key, seq) — and posts /arrived once the
-// device is linked here. It decides nothing and never blocks the loop: states
-// arrive on a latest-wins channel, and the poll runs on this goroutine (SPEC
-// §4.3).
+// arrivalWatch polls each un-arrived HID assignment targeting this host (with
+// a local declaration) every ArrivalPoll for up to ArrivalFor, posting
+// /arrived once linked. It decides nothing and reads states latest-wins so it
+// never blocks the loop.
 func (a *agent) arrivalWatch(ctx context.Context, states <-chan *state.ServerState) error {
 	if a.cfg.HIDPresent == nil || len(a.hids) == 0 {
 		<-ctx.Done()
@@ -89,13 +86,13 @@ func (w *arrivals) track(now time.Time, s *state.ServerState) {
 	}
 }
 
-// poll checks each watched device once and reports those that are
-// linked here. A device not here by the end of ArrivalFor is dropped: a later
-// arrival leaves the assignment un-arrived, which is harmless (SPEC §8).
+// poll checks each watched device once and reports those linked here. A device
+// still absent after ArrivalFor is dropped: a later link leaves the assignment
+// un-arrived, which is harmless.
 func (w *arrivals) poll(ctx context.Context) {
 	a := w.a
 	now := time.Now()
-	var arrivals []state.Arrival
+	var ready []state.Arrival
 	for key, t := range w.watching {
 		if now.Sub(t.since) > a.cfg.arrivalForOrDefault() {
 			slog.Info("device did not arrive, no longer watching", "device", t.assignment.Name, "seq", t.assignment.Seq)
@@ -110,16 +107,16 @@ func (w *arrivals) poll(ctx context.Context) {
 			continue
 		}
 		if here {
-			arrivals = append(arrivals, state.Arrival{Kind: key.Kind, Name: key.Name, Seq: t.assignment.Seq})
+			ready = append(ready, state.Arrival{Kind: key.Kind, Name: key.Name, Seq: t.assignment.Seq})
 		}
 	}
-	if len(arrivals) == 0 {
+	if len(ready) == 0 {
 		return
 	}
 	rctx, cancel := context.WithTimeout(ctx, stateTimeout)
 	defer cancel()
 	err := a.eachServer(rctx, func(ctx context.Context, base string) error {
-		return a.cfg.Client.Arrived(ctx, base, a.cfg.ID, arrivals...)
+		return a.cfg.Client.Arrived(ctx, base, a.cfg.ID, ready...)
 	})
 	if err != nil {
 		if ctx.Err() == nil {
@@ -127,7 +124,7 @@ func (w *arrivals) poll(ctx context.Context) {
 		}
 		return
 	}
-	for _, ar := range arrivals {
+	for _, ar := range ready {
 		key := state.AssignmentKey{Kind: ar.Kind, Name: ar.Name}
 		w.reported[key] = ar.Seq
 		delete(w.watching, key)

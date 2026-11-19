@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-// service_linux.go: the service subcommand — systemd install/print/uninstall (SPEC §5.6).
+// service_linux.go: the service subcommand — systemd install, print, and uninstall.
 
 package main
 
@@ -25,8 +25,8 @@ import (
 	"github.com/unbrice/soft-kvm/platform"
 )
 
-// Canonical unit templates and env-file templates, embedded so the
-// installed binary renders what packaging renders (SPEC §6.1, §6.4).
+// Canonical systemd unit and env-file templates, embedded so the installed
+// binary renders the exact units and env files that distribution packaging uses.
 //
 //go:embed units/soft-kvm.service units/soft-kvm-serve.service deploy/env.serve.example deploy/env.connect.example
 var serviceFiles embed.FS
@@ -186,16 +186,25 @@ func renderEnv(tpl, token string) string {
 	return strings.ReplaceAll(tpl, "__SOFTKVM_TOKEN__", token)
 }
 
+// checkSystemdArgs rejects any argument that cannot be represented safely in
+// a systemd unit's ExecStart line.
+func checkSystemdArgs(args []string) error {
+	for _, a := range args {
+		if _, err := quoteSystemdArg(a); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // validateServeArgs parses serve's raw argument tokens with the same flag
 // set serveCmd uses and applies everything serve validates after parsing:
 // the positional-address normalisation and the extra-argument rejection.
 // The raw tokens are what install bakes; this parse exists only so install
 // never accepts a syntax the runtime would reject.
 func validateServeArgs(args []string) error {
-	for _, a := range args {
-		if _, err := quoteSystemdArg(a); err != nil {
-			return err
-		}
+	if err := checkSystemdArgs(args); err != nil {
+		return err
 	}
 	fs, _, err := newServeFlagSet()
 	if err != nil {
@@ -223,10 +232,8 @@ func validateServeArgs(args []string) error {
 // parsing: a non-empty parsed --trigger, its list, the declarations,
 // and the -A/-D commands with the built-in takes used consistently.
 func validateConnectArgs(args []string) error {
-	for _, a := range args {
-		if _, err := quoteSystemdArg(a); err != nil {
-			return err
-		}
+	if err := checkSystemdArgs(args); err != nil {
+		return err
 	}
 	fs, v := newConnectFlagSet()
 	if err := parseArgs(fs, args); err != nil {

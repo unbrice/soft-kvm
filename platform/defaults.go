@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-// defaults.go: flag defaults shared by both OSes (SPEC §5.2).
+// defaults.go: binary naming and coordinator state path defaults shared across OSes.
 
 package platform
 
@@ -26,11 +26,10 @@ func progName() string {
 	return "soft-kvm"
 }
 
-// DefaultServeStatePath is the serve --state default (SPEC §5.2):
-// $STATE_DIRECTORY/state.json when systemd hands the unit a StateDirectory
-// (created with the right owner whatever User= the unit runs as),
-// StateDir/state.json otherwise — launchd sets no equivalent, so macOS
-// always lands on StateDir.
+// DefaultServeStatePath returns the default path for `serve --state`:
+// $STATE_DIRECTORY/state.json when systemd provides a StateDirectory= (created
+// with the right owner regardless of User=), or StateDir()/state.json
+// otherwise (launchd sets no equivalent, so macOS always uses StateDir).
 func DefaultServeStatePath() (string, error) {
 	if dirs := os.Getenv("STATE_DIRECTORY"); dirs != "" {
 		dir, _, _ := strings.Cut(dirs, ":") // one per StateDirectory= entry

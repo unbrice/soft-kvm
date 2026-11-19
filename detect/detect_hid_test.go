@@ -2,7 +2,8 @@
 //
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-// Tests for the attach detector's presence bookkeeping (SPEC §6.1).
+// detect_hid_test.go: unit tests for HID presence deduplication, --trigger
+// parsing, detector routing, and multi-source fan-in.
 
 package detect
 
@@ -18,8 +19,9 @@ func dev(path string, vid, pid uint16) *hid.DeviceInfo {
 	return &hid.DeviceInfo{Path: path, VendorID: vid, ProductID: pid}
 }
 
-// One physical attach fires one event per HID interface; only the first is an
-// edge (SPEC §6.1).
+// A USB receiver or composite peripheral exposes several HID interfaces
+// (keyboard, mouse, raw) with the same VID:PID, each firing its own connect
+// event; only the first interface of a target may produce an attach edge.
 func TestPresenceDeduplicatesInterfaces(t *testing.T) {
 	p := newPresence()
 	if !p.add(dev("/dev/hidraw4", 0x046d, 0xc548)) {

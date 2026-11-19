@@ -2,8 +2,7 @@
 //
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-// run.go: the argv runner (SPEC §11.2) and the §11.1 child-process
-// conventions.
+// run.go: argv child-process runner and graceful cancellation conventions.
 
 package platform
 
@@ -19,9 +18,10 @@ import (
 	"time"
 )
 
-// CommandContext builds a *exec.Cmd with the §11.1 conventions: cancel sends
-// SIGTERM first (a SIGKILL mid-I2C transaction is the fallback, not the first
-// move), and WaitDelay bounds how long SIGKILL is withheld.
+const cancelWaitDelay = 2 * time.Second
+
+// CommandContext builds an *exec.Cmd that sends SIGTERM on cancel and waits
+// cancelWaitDelay before SIGKILL so tools like ddcutil are not cut mid-I²C.
 func CommandContext(ctx context.Context, argv []string) *exec.Cmd {
 	cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
 	cmd.Cancel = func() error {
@@ -31,7 +31,7 @@ func CommandContext(ctx context.Context, argv []string) *exec.Cmd {
 		}
 		return err
 	}
-	cmd.WaitDelay = 2 * time.Second
+	cmd.WaitDelay = cancelWaitDelay
 	return cmd
 }
 
@@ -62,9 +62,8 @@ func Output(ctx context.Context, argv []string) ([]byte, error) {
 	return out.Bytes(), nil
 }
 
-// ShellArgv wraps the --notify-cmd flag string for `sh -c` — its per-OS
-// defaults carry shell quoting, so it runs through a shell. The trailing
-// SWITCH-CMD is the opposite: an argv slice, never a shell string (SPEC §9).
+// ShellArgv wraps --notify-cmd for `sh -c`: its per-OS defaults carry shell
+// quoting, unlike -A/-D commands which are split into argv slices directly.
 func ShellArgv(cmdline string) []string {
 	return []string{"sh", "-c", cmdline}
 }

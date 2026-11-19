@@ -2,11 +2,9 @@
 //
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-// hidpp.go: Logitech HID++ changeHost (0x1814) host switching — device
-// declarations and the send that moves a declared device (SPEC §5.5) — plus
-// the HID++ 1.0 register reads used to inventory receiver pairing tables.
-// Pure report framing is split from I/O so it can be table-tested without
-// hardware.
+// hidpp.go: Logitech HID++ changeHost (0x1814), device declarations, pairing
+// tables, and receiver link notifications. Pure framing is split from I/O for
+// table testing without hardware.
 
 package hidpp
 
@@ -26,22 +24,30 @@ import (
 )
 
 const (
-	reportShort = 0x10 // 7-byte HID++ report — requests are built short
-	reportLong  = 0x11 // 20-byte HID++ report — replies, and requests where 0x10 is undeclared
-
-	reportLongLen = 20
+	// HID++ wire framing:
+	//   Short report (0x10, 7 bytes):  [0x10, devIdx, featIdx/subID, fn<<4|sw / addr, param0..2]
+	//   Long report  (0x11, 20 bytes): [0x11, devIdx, featIdx/subID, fn<<4|sw / addr, param0..15]
+	// Requests are built short (receivers STALL 20-byte SET_REPORT on their
+	// control pipe) and reframed long on interfaces that declare only 0x11.
+	reportShort    = 0x10
+	reportLong     = 0x11
+	reportShortLen = 7
+	reportLongLen  = 20
 
 	// Error replies arrive in a normal short/long report; the sub-ID byte
 	// (report[2]) carries the error indicator, followed by the request's
-	// feature index, function|swID and the error code.
-	errSubShort = 0x8F // error reply in a short report
-	errSubLong  = 0xFF // error reply in a long report
+	// feature index (or HID++ 1.0 sub-ID), function|swID (or register address),
+	// and the error code in report[5].
+	errSubShort = 0x8F // HID++ 1.0 error reply (also used by receivers rejecting a 2.0 slot request)
+	errSubLong  = 0xFF // HID++ 2.0 error reply
 
 	// HID++ 1.0 register reads, answered locally by receivers at 0xFF.
-	subRegReadShort = 0x81 // short register read
-	subRegReadLong  = 0x83 // long register read (registers 0x200+)
+	// Following Solaar's convention, register numbers >= 0x200 select a long
+	// read (0x83) with the low byte (register & 0xFF) as the wire address.
+	subRegReadShort = 0x81 // short register read (3-byte payload)
+	subRegReadLong  = 0x83 // long register read (16-byte payload, registers 0x200+)
 
-	regReceiverInfo = 0x2B5 // receiver info register: the pairing table
+	regReceiverInfo = 0x2B5 // receiver info register (wire address 0xB5, long): pairing table & names
 
 	// Pairing-info sub-registers per slot: Unifying 0x20+slot-1, Bolt
 	// 0x50+slot (Solaar hidpp10_constants.py InfoSubRegisters).
@@ -55,7 +61,7 @@ const (
 	featRoot       = 0x0000 // IRoot: fn 0 getFeature, always at index 0
 	featFeatureSet = 0x0001 // IFeatureSet: every HID++ 2.0 device has it
 	featDeviceName = 0x0005 // GetDeviceNameType: fn 2 is getDeviceType
-	featChangeHost = 0x1814 // changeHost: fn 1 is setHost
+	featChangeHost = 0x1814 // changeHost: fn 0 getHostInfo, fn 1 setHost
 
 	fnGetFeature    = 0
 	fnGetHostInfo   = 0
@@ -79,8 +85,9 @@ const (
 
 	// subDeviceConnection is the HID++ 1.0 device-connection notification a
 	// receiver sends, unprompted, whenever a paired device's radio link comes
-	// up or goes down. Bit 0x40 of its first parameter is set when the link is
-	// NOT established (Solaar notifications.py).
+	// up or goes down: [reportID, slot, 0x41, protocol, flags, ...]. Bit 0x40
+	// in byte 4 (flags) is set when the link is NOT established (Solaar
+	// notifications.py).
 	subDeviceConnection = 0x41
 	linkNotEstablished  = 0x40
 
@@ -156,9 +163,10 @@ func ParseTarget(s string) (vid, pid uint16, slot uint8, err error) {
 	return uint16(v), uint16(p), slot, nil
 }
 
-// Target is a device as this host reaches it: a receiver's pairing slot, or —
-// with Slot 0 — a peripheral whose own HID node comes and goes with its link,
-// as over Bluetooth. VID:PID is the receiver's when Slot is set (SPEC §5.5).
+// Target is a device as this host reaches it: a receiver's pairing slot (1-6,
+// stored in receiver flash, with VID:PID naming the receiver), or — with
+// Slot 0 — a standalone peripheral whose own HID node comes and goes with its
+// link, as over Bluetooth.
 type Target struct {
 	VID, PID uint16
 	Slot     uint8
@@ -178,8 +186,9 @@ func (t Target) Compare(o Target) int {
 }
 
 // Declaration is a parsed `--declare-hid 'NAME VID:PID[:SLOT] [host=N]'`: the
-// device every host calls Name reaches this host as Target, on Easy-Switch
-// channel Channel (SPEC §5.5).
+// device every host calls Name (shared across hosts even when one reaches it
+// through a receiver slot and another over Bluetooth) reaches this host as
+// Target, on Easy-Switch channel Channel.
 type Declaration struct {
 	Name   string
 	Target Target
@@ -195,10 +204,10 @@ var nameRE = regexp.MustCompile(`^[A-Za-z0-9._-]{1,64}$`)
 // ValidName reports whether s is a device name, the same on every host.
 func ValidName(s string) bool { return nameRE.MatchString(s) }
 
-// ParseDeclaration validates the words of a device declaration. Taking the
-// device needs the channel: no other host can derive it, and the assignee has
-// to say it before the device is there to ask (SPEC §5.5). It is the channel
-// as printed on the key (1-MaxChannel), matching the 1-based pairing slots.
+// ParseDeclaration validates a device declaration. Taking a device requires
+// host=N (1-MaxChannel, matching the Easy-Switch key): changeHost only reports
+// the active host's channel, never a peer's, so the assignee must declare its
+// own channel ahead of time.
 func ParseDeclaration(args []string) (Declaration, error) {
 	const usage = "want NAME VID:PID[:SLOT] [host=N]"
 	if len(args) != 2 && len(args) != 3 {
@@ -215,23 +224,23 @@ func ParseDeclaration(args []string) (Declaration, error) {
 	if len(args) == 2 {
 		return d, nil
 	}
-	spec, ok := strings.CutPrefix(args[2], "host=")
+	channelStr, ok := strings.CutPrefix(args[2], "host=")
 	if !ok {
 		return Declaration{}, fmt.Errorf("invalid argument %q for device %q: %s", args[2], args[0], usage)
 	}
-	n, err := strconv.ParseUint(spec, 10, 8)
+	n, err := strconv.ParseUint(channelStr, 10, 8)
 	if err != nil || n < 1 || n > MaxChannel {
 		return Declaration{}, fmt.Errorf("invalid host channel %q for device %q: want 1-%d, as printed on the key",
-			spec, args[0], MaxChannel)
+			channelStr, args[0], MaxChannel)
 	}
 	d.Channel = uint8(n)
 	return d, nil
 }
 
-// Present reports whether the device is linked to this host: for a pairing
-// slot, whether the receiver says the slot holds the link (a receiver that is
-// not plugged in is false, not an error); for a bare VID:PID, whether a HID
-// node of it is enumerated, which opens nothing (SPEC §4.3, §5.5).
+// Present reports whether the device is linked to this host, as used by
+// take-hid and the arrival watcher. For a pairing slot it probes the receiver
+// (an unplugged receiver returns false, nil); for a bare VID:PID it checks
+// whether any matching HID node is enumerated, opening nothing.
 func (t Target) Present(ctx context.Context) (bool, error) {
 	if t.Slot != 0 {
 		on, err := SlotOnline(ctx, t.VID, t.PID, t.Slot)
@@ -251,10 +260,11 @@ func (t Target) Present(ctx context.Context) (bool, error) {
 }
 
 // Send moves the device to Easy-Switch channel (1-MaxChannel) with changeHost.
-// sent is false, with a nil error, when the device is not linked to this host:
-// HID node absent, receiver absent, or the slot off the link. There is then
-// nothing to move, which is not a failure (SPEC §5.5). A dropped link while
-// waiting for the ACK is the device switching away, not an error.
+// sent is false with a nil error when the device is not linked here (node
+// absent, receiver absent, or slot off-link) — not a failure, so a peripheral
+// that already moved or triggered the switch is skipped. A dropped link or
+// silence while awaiting the ACK means the device switched away; arrival on
+// the assignee is the receipt.
 func (t Target) Send(ctx context.Context, channel uint8) (sent bool, err error) {
 	if channel < 1 || channel > MaxChannel {
 		return false, fmt.Errorf("device %s: channel %d outside 1-%d", t, channel, MaxChannel)
@@ -297,14 +307,9 @@ func (c *conn) moveTo(ctx context.Context, t Target, channel uint8) (bool, error
 	return true, c.setHost(ctx, feat, devIdx, channel-1)
 }
 
-// CurrentChannel reports which Easy-Switch channel (1-MaxChannel) this host
-// occupies on the given device — changeHost's getHostInfo, which returns the
-// host count and the current host index. slot 0 addresses a directly attached
-// device.
-//
-// A host can always learn its *own* channel, never the peer's: `detect` prints
-// it for the declaration, which is how the assignee tells the others (SPEC
-// §5.5).
+// CurrentChannel queries changeHost's getHostInfo (fn 0) for the Easy-Switch
+// channel (1-MaxChannel) this host occupies; slot 0 addresses a direct device.
+// Used by `detect` to fill in host=N while the device is linked here.
 func CurrentChannel(ctx context.Context, vid, pid uint16, slot uint8) (uint8, error) {
 	c, err := openInterface(ctx, vid, pid)
 	if err != nil {
@@ -456,8 +461,9 @@ func openInterface(ctx context.Context, vid, pid uint16) (*conn, error) {
 		return c, nil
 	}
 	if len(openErrs) == tried {
-		// None of the candidates could even be opened — on Linux that is
-		// usually the missing hidraw write permission (SPEC §5.5).
+		// None of the candidates could even be opened — on Linux this is
+		// usually missing hidraw O_RDWR permission (no udev uaccess/group
+		// rule); on macOS it can be Input Monitoring TCC gating.
 		return nil, fmt.Errorf("cannot open a HID interface for %04x:%04x: %w", vid, pid, errors.Join(openErrs...))
 	}
 	if lastErr != nil {
@@ -552,7 +558,7 @@ func (c *conn) getKind(ctx context.Context, devIdx uint8) (Kind, error) {
 
 // errLinkDropped marks a read that failed because the device went away
 // mid-exchange (EIO on Linux hidraw). For setHost that is the device
-// switching hosts mid-ACK — a success, not a failure (SPEC §5.5).
+// switching hosts mid-ACK — a success, not a failure.
 var errLinkDropped = errors.New("hidpp: link dropped")
 
 // ErrNoInterface means the device is not present on this host at all. For a
@@ -643,12 +649,14 @@ func (c *conn) exchange(ctx context.Context, report []byte, match func([]byte) (
 
 // send writes one request. A short request the interface refuses for want
 // of a short report is resent long, and later ones go out long from the
-// start: Bluetooth LE peripherals declare only the long report (SPEC §5.5).
+// start: Bluetooth LE peripherals (such as Ergo K860 and Lift) omit 0x10 from
+// their report descriptor and declare only the 20-byte long report (0x11).
 // Only macOS reports the missing report (kIOReturnNotFound); Linux hidraw
-// sends any report ID as is, so a long-only peripheral paired with Linux
-// stays silent instead and the handshake times out. When the resend ran,
-// its error is the one returned: NotFound again means no HID++ report at
-// all, anything else (the Input Monitoring gate) is the actionable one.
+// sends any report ID as is and BlueZ drops undeclared ones, so a long-only
+// peripheral paired with Linux stays silent and the handshake times out. When
+// the resend ran, its error is the one returned: NotFound again means no
+// HID++ report at all, anything else (such as Input Monitoring denial) is the
+// actionable one.
 func (c *conn) send(ctx context.Context, report []byte) error {
 	if c.long && len(report) > 0 && report[0] == reportShort {
 		report = toLongReport(report)
@@ -667,14 +675,10 @@ func (c *conn) send(ctx context.Context, report []byte) error {
 	return nil
 }
 
-// buildReport frames a HID++ 2.0 request in the short report: report ID,
-// device index, feature index, function<<4|sw, then the parameters.
-// Receivers and most devices carry the 7-byte short report and our requests
-// never exceed its 3 parameter bytes; Logitech receivers STALL the 20-byte
-// SET_REPORT on their control pipe. An interface without the short report
-// gets each request resent long (send).
+// buildReport frames a short HID++ 2.0 request (see reportShort); send
+// reframes it long if the interface declares no short report.
 func buildReport(devIdx, featIdx, fn, sw uint8, params []byte) []byte {
-	r := make([]byte, 7)
+	r := make([]byte, reportShortLen)
 	r[0] = reportShort
 	r[1] = devIdx
 	r[2] = featIdx
@@ -777,8 +781,8 @@ type Inventory struct {
 }
 
 // Probe opens the first HID++ interface of VID:PID and reports the device
-// kind; for a receiver it also reports the occupied pairing slots. Used by
-// `detect` to draw the slot map (SPEC §5.5).
+// kind; for a receiver it also inventories occupied pairing slots from the
+// receiver's local flash table. Used by `detect` to build the slot map.
 func Probe(ctx context.Context, vid, pid uint16) (*Inventory, error) {
 	c, err := openInterface(ctx, vid, pid)
 	if err != nil {
@@ -810,7 +814,7 @@ func Probe(ctx context.Context, vid, pid uint16) (*Inventory, error) {
 // returns the occupied slots. ok is false when nothing answers the register
 // reads at all — the interface is not a receiver.
 func (c *conn) pairingTable(ctx context.Context) (paired []PairedDevice, ok bool) {
-	for slot := uint8(1); slot <= 6; slot++ {
+	for slot := uint8(1); slot <= MaxPairingSlot; slot++ {
 		data, bolt, answered := c.readPairingInfo(ctx, slot)
 		if !answered {
 			// Silence on the very first read means no receiver; a receiver
@@ -856,7 +860,8 @@ func (c *conn) readPairingInfo(ctx context.Context, slot uint8) (data []byte, bo
 
 // pairingKind extracts the device kind from a pairing-info reply. data starts
 // at the echoed sub-register byte (Solaar's slicing convention): the HID++
-// 1.0 kind nibble is at data[7] on Unifying, data[1] on Bolt.
+// 1.0 kind nibble (0x01 = keyboard, 0x02 = mouse) is at data[7] on Unifying
+// and data[1] on Bolt.
 func pairingKind(bolt bool, data []byte) Kind {
 	var nibble byte
 	if bolt {
@@ -953,15 +958,17 @@ type LinkEvent struct {
 	Established bool
 }
 
-// WatchLinks sends one LinkEvent per device-connection notification from the
-// receiver at VID:PID until ctx is done, then returns nil.
+// WatchLinks sends one LinkEvent per HID++ 1.0 device-connection (0x41)
+// notification from the receiver at VID:PID until ctx is done, then returns
+// nil.
 //
-// This is a passive tap, not a poll. A receiver cannot be asked for live link
-// state: register 0x02 returns the paired-device count, and the "announce
+// This is a passive tap, not a poll. A receiver cannot be polled for live link
+// state: register 0x02 returns only the paired-device count, and the "announce
 // every device" write (0x02 <- 0x02) replays a fabricated arrival whose link
-// bit does not track reality. The receiver does volunteer the truth the
-// instant a link changes, which is where the kernel's own view comes from
-// (SPEC §6.1).
+// bit does not track reality (reporting a device linked even while it is on
+// another host). The receiver does volunteer an unsolicited 0x41 notification
+// the instant a link changes — the same signal Linux's hid-logitech-hidpp
+// driver uses to update hidpp_battery_*/online.
 func WatchLinks(ctx context.Context, vid, pid uint16, events chan<- LinkEvent) error {
 	c, err := openInterface(ctx, vid, pid)
 	if err != nil {

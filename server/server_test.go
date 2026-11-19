@@ -28,11 +28,8 @@ import (
 
 const testToken = "test-token-12345"
 
-func testServer(t *testing.T) (*server.Server, *httptest.Server) {
+func startTLSServer(t *testing.T, s *server.Server) *httptest.Server {
 	t.Helper()
-	statePath := filepath.Join(t.TempDir(), "state.json")
-	s := server.NewServer(statePath, testToken)
-	s.SetWaitTimeout(200 * time.Millisecond)
 	srv := httptest.NewUnstartedServer(s.Handler())
 	tlsCfg, err := identity.ServerTLSConfig(testToken)
 	if err != nil {
@@ -40,7 +37,15 @@ func testServer(t *testing.T) (*server.Server, *httptest.Server) {
 	}
 	srv.TLS = tlsCfg
 	srv.StartTLS()
-	return s, srv
+	return srv
+}
+
+func testServer(t *testing.T) (*server.Server, *httptest.Server) {
+	t.Helper()
+	statePath := filepath.Join(t.TempDir(), "state.json")
+	s := server.NewServer(statePath, testToken)
+	s.SetWaitTimeout(200 * time.Millisecond)
+	return s, startTLSServer(t, s)
 }
 
 func testHTTPClient(t *testing.T, token string) *http.Client {
@@ -121,13 +126,7 @@ func TestServerClaimPersists(t *testing.T) {
 	statePath := filepath.Join(t.TempDir(), "state.json")
 	s := server.NewServer(statePath, testToken)
 	s.SetWaitTimeout(200 * time.Millisecond)
-	srv := httptest.NewUnstartedServer(s.Handler())
-	tlsCfg, err := identity.ServerTLSConfig(testToken)
-	if err != nil {
-		t.Fatalf("ServerTLSConfig: %v", err)
-	}
-	srv.TLS = tlsCfg
-	srv.StartTLS()
+	srv := startTLSServer(t, s)
 	defer srv.Close()
 
 	// The server only accepts a claim for a live id (or with force=true).
@@ -275,28 +274,17 @@ func TestServerStateLive(t *testing.T) {
 	go func() {
 		waitDone <- doReq(t, http.MethodGet, waitURL, nil)
 	}()
-	deadline := time.Now().Add(time.Second)
-	for {
-		st = s.CurrentState()
-		if st.Live["mac"] {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("waiter never registered")
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
+	waitForLive(t, s, "mac")
 
-	// Close the wait by cancelling its request context.
-	// (The httptest server request context is tied to the client request;
-	// closing the response body after the server starts the handler does not
-	// cancel it. We let it time out instead.)
+	// Close the wait by letting it time out (the httptest server request
+	// context is tied to the client request, so closing the response body
+	// after the handler starts does not cancel it).
 	waitResp := <-waitDone
 	mustStatus(t, waitResp, http.StatusNoContent)
 	_ = waitResp.Body.Close()
 
-	// The closed wait leaves mac live for LiveGraceTime: the agent re-opens
-	// its long-poll one /state round trip later (SPEC §4.3).
+	// The closed wait leaves mac live for LiveGraceTime so another host reading
+	// /state during mac's /state -> /wait turnaround still sees mac as live.
 	if st = s.CurrentState(); !st.Live["mac"] {
 		t.Fatalf("mac not live inside the grace: %+v", st.Live)
 	}
@@ -386,13 +374,7 @@ func TestServerEpochBackwards(t *testing.T) {
 
 	s1 := server.NewServer(statePath, testToken)
 	s1.SetWaitTimeout(200 * time.Millisecond)
-	srv1 := httptest.NewUnstartedServer(s1.Handler())
-	tlsCfg, err := identity.ServerTLSConfig(testToken)
-	if err != nil {
-		t.Fatalf("ServerTLSConfig: %v", err)
-	}
-	srv1.TLS = tlsCfg
-	srv1.StartTLS()
+	srv1 := startTLSServer(t, s1)
 	defer srv1.Close()
 
 	resp := doReq(t, http.MethodPost, srv1.URL+"/claim/linux?force=true", nil)
@@ -429,9 +411,6 @@ func TestServerCorruptState(t *testing.T) {
 }
 
 func TestServerRunShutdown(t *testing.T) {
-	_, srv := testServer(t)
-	defer srv.Close()
-
 	// Run on an ephemeral port and cancel the context; Shutdown should complete
 	// quickly because BaseContext ties request contexts to ctx.
 	ctx, cancel := context.WithCancel(context.Background())
@@ -627,8 +606,8 @@ func TestServerTakeRecordsAssignments(t *testing.T) {
 	}
 }
 
-// A restarted agent re-posts its takes for free, but a re-activation records
-// them anew (SPEC §7).
+// A restarted agent re-posts its takes for free under the same activation,
+// whereas a re-activation (retake) records them anew with a fresh seq.
 func TestServerTakeNewActivationRecordsAgain(t *testing.T) {
 	s, srv := testServer(t)
 	defer srv.Close()
@@ -790,13 +769,7 @@ func TestServerArrived(t *testing.T) {
 func TestServerAssignmentsPersist(t *testing.T) {
 	statePath := filepath.Join(t.TempDir(), "state.json")
 	s := server.NewServer(statePath, testToken)
-	srv := httptest.NewUnstartedServer(s.Handler())
-	tlsCfg, err := identity.ServerTLSConfig(testToken)
-	if err != nil {
-		t.Fatal(err)
-	}
-	srv.TLS = tlsCfg
-	srv.StartTLS()
+	srv := startTLSServer(t, s)
 	defer srv.Close()
 	c, base := realClient(t), baseOf(t, srv)
 
@@ -815,9 +788,7 @@ func TestServerAssignmentsPersist(t *testing.T) {
 
 	// The reloaded server remembers the activation each assignment was taken
 	// under: an identical re-take from a restarted agent changes nothing.
-	srv2 := httptest.NewUnstartedServer(s2.Handler())
-	srv2.TLS = tlsCfg
-	srv2.StartTLS()
+	srv2 := startTLSServer(t, s2)
 	defer srv2.Close()
 	if err := c.Take(t.Context(), baseOf(t, srv2), "mac", 1, takes); err != nil {
 		t.Fatal(err)

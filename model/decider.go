@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-// decider.go: the pure decision state machine (SPEC §4.3, §11.3).
+// decider.go: the pure decision state machine (no I/O, no goroutines, no clock).
 
 package model
 
@@ -18,8 +18,10 @@ import (
 	"github.com/unbrice/soft-kvm/state"
 )
 
-// Observation is what the agent saw, the decider's only input besides the
-// time. At most one field is set: none when only time passed (SPEC §11.3).
+// Observation is one event the agent witnessed, the decider's only input
+// besides the current time. At most one field is set; an empty Observation
+// means only time passed (a wake deadline fired). Each completion field is the
+// past-tense counterpart of the Decision that started the work.
 type Observation struct {
 	Attach   bool                 // receiver attach edge from the Detector
 	Detach   bool                 // all watched receivers/slots are absent
@@ -48,8 +50,8 @@ type AssignmentGivenAway struct {
 // It is not a failure.
 var ErrNotHere = errors.New("nothing to move on this host")
 
-// Decision is the decider's only output. The agent carries it out and feeds
-// results back as the next Observation (SPEC §11.3).
+// Decision is an imperative returned by Decide. The agent carries it out and
+// reports asynchronous completions back as the next Observation.
 type Decision struct {
 	Claim    string             // non-empty: POST /claim/<id>
 	Run      []Command          // run these commands, in parallel
@@ -59,8 +61,8 @@ type Decision struct {
 	Log      string             // non-empty: the decision loop logs it at Info
 }
 
-// Built-in -A commands: the agent runs them in-process instead of exec'ing
-// them (SPEC §5.4).
+// Built-in --on-activation (-A) command names: the agent runs them in-process
+// instead of exec'ing child processes.
 const (
 	TakeScreen = "take-screen"
 	TakeHID    = "take-hid"
@@ -97,23 +99,24 @@ func (c Command) String() string {
 	return strings.Join(c.Argv, " ")
 }
 
-// DeciderConfig is the policy knobs from the connect flags (SPEC §5.4).
+// DeciderConfig holds the policy knobs configured via `connect` flags.
 type DeciderConfig struct {
 	ID string
-	// OnActivation runs when this host becomes the owner, OnDeactivation when
-	// it stops being the owner; each is an ordered list of argv slices
-	// (SPEC §4.3, §5.4). Either may be empty. In OnActivation the argv
-	// take-screen and take-hid run in-process.
+	// OnActivation runs when this host becomes the owner (or is re-activated),
+	// and OnDeactivation runs when it stops being the owner. Each entry is an
+	// argv slice; commands in a list run in parallel and either list may be
+	// empty. In OnActivation, the reserved names TakeScreen and TakeHID run
+	// in-process to post this host's declarations as takes.
 	OnActivation   [][]string
 	OnDeactivation [][]string
 	Settle         time.Duration
 	SwitchRetries  int
 	RetrySpacing   time.Duration
-	// ArrivalWindow is how long a host that sent a device waits for the
-	// assignee to report it arrived (SPEC §4.3).
+	// ArrivalWindow is how long a host that sent a HID device waits for the
+	// assignee to report arrival before counting the attempt as failed.
 	ArrivalWindow time.Duration
-	// Cooldown, BreakerWindow, BreakerMax and BreakerPause tune the §4.3
-	// rate limit, counted per assignment name.
+	// Cooldown, BreakerWindow, BreakerMax, and BreakerPause tune the per-name
+	// give-away cooldown and global circuit breaker.
 	Cooldown      time.Duration
 	BreakerWindow time.Duration
 	BreakerMax    int
@@ -139,9 +142,9 @@ type ownership struct {
 	activation int64
 }
 
-// handled is what this host has handled, as agent.json persists it: the
-// ownership whose commands last ran, and the seq of each assignment last
-// handled (SPEC §4.3).
+// handled is what this host has already acted on, as persisted in agent.json:
+// the ownership (owner + activation) whose -A/-D commands last ran, and the
+// seq of each assignment last handled.
 type handled struct {
 	ownership ownership
 	seqs      map[state.AssignmentKey]state.Seq
@@ -173,11 +176,11 @@ func (h handled) agentState() *state.AgentState {
 	return rec
 }
 
-// rateLimiter holds back giving an assignment away, never commands (SPEC
-// §4.3), two ways: a cooldown per name after each attempt, and a circuit
-// breaker: BreakerMax attempts of one name within BreakerWindow pause every
-// name for BreakerPause. It stores when the attempts were made, and derives
-// both from them.
+// rateLimiter throttles giving assignments away — never -A/-D commands, which
+// are not one-way doors — in two ways: a per-name cooldown after each write
+// attempt, and a circuit breaker that pauses every give-away for BreakerPause
+// once one name reaches BreakerMax attempts within BreakerWindow. It stores
+// recent attempt timestamps and derives both holds from them on read.
 type rateLimiter struct {
 	cfg DeciderConfig
 	// recent is the attempts per name still within the cooldown or the
@@ -373,10 +376,12 @@ func (r record) String() string {
 	return strings.Join(parts, ", ")
 }
 
-// job is the work in flight: the -A or -D commands an ownership change runs,
-// or the assignments a reconcile gives away, issued together; then, once every task is settled, the record of what it handled —
-// a restart before the record runs the tasks again. A job is built whole, its
-// tasks pending, and drops the tasks a newer state no longer calls for.
+// job is the work in flight — at most one job runs at a time, either the -A or
+// -D commands of an ownership change or a batch of pending assignments to give
+// away. Tasks are issued together, then once every task is settled the job
+// records what it handled (a restart before recording runs the tasks again). A
+// job is built whole with pending tasks and drops tasks a newer state no longer
+// calls for.
 type job struct {
 	commands    []*commandTask    // in the order the flags list them, run in parallel
 	assignments []*assignmentTask // in the order /state lists them
@@ -572,22 +577,27 @@ func (j *job) commandsExpired(s *state.ServerState, me string) string {
 
 // dropExpiredAssignments drops the assignment tasks s no longer calls for. An
 // assignment that is gone or has a new seq was replaced by a newer take, which
-// is pending on its own, not part of this job; the record keeps the old seq
-// as handled. An assignee that is not the owner or no longer live stops the
-// tasks not in flight, and leaves the assignment out of the record, so it
-// stays pending until a state shows the assignee owning and live again — the
-// gates that held it back at reconcile.
+// will be reconciled on its own once this job settles; the record keeps the old
+// seq as handled. An assignee that is not the current owner or no longer live
+// stops tasks not currently in flight and deletes them from the record so they
+// stay pending until a state shows the assignee owning and live again —
+// matching the gates applied at reconcile.
 func (j *job) dropExpiredAssignments(s *state.ServerState, current map[state.AssignmentKey]state.Assignment) {
 	for _, t := range j.assignments {
 		key := t.assignment.Key()
 		a, ok := current[key]
-		switch {
-		case !ok || a.Seq != t.assignment.Seq:
+		if !ok || a.Seq != t.assignment.Seq {
 			t.drop("a newer take replaced its assignment")
-		case t.assignment.Assignee != s.Owner && t.status != issued && t.status != done && t.status != dropped:
+			continue
+		}
+		if t.status == issued || t.status == done || t.status == dropped {
+			continue
+		}
+		switch {
+		case t.assignment.Assignee != s.Owner:
 			t.drop(fmt.Sprintf("assignee %q is not the owner (%q); it stays pending", t.assignment.Assignee, s.Owner))
 			delete(j.record.seqs, key)
-		case !s.Live[t.assignment.Assignee] && t.status != issued && t.status != done && t.status != dropped:
+		case !s.Live[t.assignment.Assignee]:
 			t.drop(fmt.Sprintf("assignee %q is not live; it stays pending", t.assignment.Assignee))
 			delete(j.record.seqs, key)
 		}
@@ -636,9 +646,8 @@ func (j *job) failureLogs() []Decision {
 }
 
 // notifyFor names, once the job is settled, the assignments host me notifies
-// for: given away and still failed after the last attempt, with me as their
-// previous assignee — the one the user is looking at. Any other host only logs
-// the failure (SPEC §4.3).
+// for: still failed after the last attempt, with me as their previous assignee
+// — the one the user is looking at. Any other host only logs the failure.
 func (j *job) notifyFor(me string) []string {
 	var names []string
 	for _, t := range j.assignments {
@@ -658,13 +667,13 @@ func assignmentsByKey(s *state.ServerState) map[state.AssignmentKey]state.Assign
 	return m
 }
 
-// claimHold is how long after a claim this host holds back giving assignments
-// away while it is not yet the owner: sized to cover the agent's 4-attempt
-// claim retry budget (5s HTTP timeout + 2s spacing).
+// claimHold is how long after emitting a claim this host holds back giving
+// assignments away while it is not yet the server owner, covering the agent's
+// 4-attempt claim retry budget (each bounded to 5 s plus exponential backoff).
 const claimHold = 30 * time.Second
 
-// Decider is the decision state machine: no I/O, no goroutines, no clock. All
-// time arrives as Decide's now (SPEC §11.3).
+// Decider is the pure decision state machine: no I/O, no goroutines, no clock.
+// All timestamps arrive as Decide's now parameter.
 type Decider struct {
 	cfg DeciderConfig
 
@@ -693,10 +702,9 @@ type Decider struct {
 	lastClaim     time.Time
 }
 
-// NewDecider creates a decider from what agent.json says this host handled.
-// rec is nil when there is no agent.json: the first State observation adopts
-// the server's owner, activation and assignments as handled and never switches
-// (SPEC §4.3).
+// NewDecider creates a decider from agent.json. When rec is nil (fresh host),
+// the first State adopts the server's owner, activation, and assignments as
+// handled without switching.
 func NewDecider(cfg DeciderConfig, rec *state.AgentState) (*Decider, error) {
 	m := &Decider{
 		cfg:     cfg,
@@ -711,11 +719,11 @@ func NewDecider(cfg DeciderConfig, rec *state.AgentState) (*Decider, error) {
 		seqs:      make(map[state.AssignmentKey]state.Seq, len(rec.HandledSeqs)),
 	}
 	for k, seq := range rec.HandledSeqs {
-		if key, ok := state.ParseAssignmentKey(k); ok {
-			m.handled.seqs[key] = seq
-		} else {
+		key, ok := state.ParseAssignmentKey(k)
+		if !ok {
 			return nil, fmt.Errorf("invalid assignment key: %q", k)
 		}
+		m.handled.seqs[key] = seq
 	}
 	return m, nil
 }
@@ -802,7 +810,8 @@ func (m *Decider) holdUntil(now time.Time) time.Time {
 }
 
 // handleRan records the results of the commands in flight. A result is
-// accepted only while its issue is outstanding (SPEC §4.3).
+// accepted only while an issued command batch is outstanding; a late result is
+// logged and ignored so it cannot be mistaken for a retry's outcome.
 func (m *Decider) handleRan(d *CommandsRun) []Decision {
 	if m.job == nil || !m.job.reportRun(d.Results) {
 		return []Decision{{Log: "ignoring a late command result"}}
@@ -811,8 +820,8 @@ func (m *Decider) handleRan(d *CommandsRun) []Decision {
 }
 
 // handleGaveAway records the result of one assignment give-away in flight. A
-// result is accepted only while that assignment's issue is outstanding
-// (SPEC §4.3).
+// result is accepted only while that assignment's issue is outstanding; a late
+// result is logged and ignored.
 func (m *Decider) handleGaveAway(now time.Time, d *AssignmentGivenAway) []Decision {
 	if m.job == nil || !m.job.reportGiveAway(now, d.Key, d.Err) {
 		return []Decision{{Log: "ignoring a late give-away result"}}
@@ -820,10 +829,9 @@ func (m *Decider) handleGaveAway(now time.Time, d *AssignmentGivenAway) []Decisi
 	return nil
 }
 
-// reconcile returns the job a state calls for while idle, nil when none, and
-// why: in priority order, the activation edge, the deactivation edge, then
-// pending assignments (SPEC §4.3). Reconciling a state again changes nothing
-// once its job is over: every job records what it handled.
+// reconcile returns the job a state calls for while idle, or nil when none:
+// activation edge, deactivation edge, then pending assignments. Reconciling
+// the same state again changes nothing once its job settles.
 func (m *Decider) reconcile(now time.Time, s *state.ServerState) (*job, []Decision) {
 	me := m.cfg.ID
 	last := m.handled.ownership
@@ -880,9 +888,10 @@ type pendingAssignment struct {
 	until      time.Time // rateLimited or claimPending: when the hold lets it go
 }
 
-// pendingAssignments assesses the assignments of s host me has not handled:
-// someone else's, at a seq it has not handled yet. It is the one place the
-// gates and the rate limiter are applied.
+// pendingAssignments assesses another host's assignments in s whose seq me has
+// not handled yet. Giving a screen away is a one-way door (DDC goes silent
+// once the monitor leaves this input), so this is the single place where all
+// give-away gates and the rate limiter are applied.
 func pendingAssignments(now time.Time, s *state.ServerState, me string, h handled, l *rateLimiter, holdUntil time.Time) []pendingAssignment {
 	var ps []pendingAssignment
 	for _, a := range s.Assignments {

@@ -2,11 +2,12 @@
 //
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-// HID attach detector (Linux and macOS): HID device add/remove events via
-// github.com/telesma-app/hid — purego FFI, no cgo, no forked processes.
-// Matches any of the configured VID:PID targets: the USB receiver and,
-// optionally, a Bluetooth keyboard (HID over BT surfaces like any HID
-// device on both OSes) (SPEC §6.1, §6.3).
+// detect_hid.go: HID attach detector for Linux and macOS using
+// github.com/telesma-app/hid (netlink uevents on Linux hidraw, IOHIDManager
+// matching callbacks on macOS — purego FFI, no cgo, no forked processes).
+// Matches any configured slotless VID:PID target: a USB receiver moved by a
+// switch, or a Bluetooth peripheral (HID over Bluetooth surfaces as a standard
+// HID node on both OSes).
 
 package detect
 
@@ -23,10 +24,9 @@ type vidpid struct{ vid, pid uint16 }
 // presence tracks which interface paths of which targets are attached. It
 // answers one question: did this target just go from absent to present?
 //
-// The bookkeeping is per target, not global. The receiver a keyboard is
-// paired through is itself a useful --trigger and stays plugged in for
-// months, so a single global count never returns to zero and would mask
-// every later attach edge (SPEC §6.1).
+// The bookkeeping is per target, not global. A receiver that stays plugged in
+// for months may be watched alongside a moving peripheral, so a single global
+// count would never return to zero and would mask every later attach edge.
 type presence struct {
 	paths map[string]vidpid // attached interface path → its target
 	count map[vidpid]int    // interfaces currently attached per target
@@ -105,8 +105,11 @@ func (d *HIDDetector) run(ctx context.Context, id int, reports chan<- sourceRepo
 	if err != nil {
 		return fmt.Errorf("hid watch: %w", err)
 	}
-	// A failed close leaves the library's event goroutine running; the caller
-	// may re-watch, so a leak would stack watchers.
+	// The hid watcher runs on a library goroutine (netlink poll on Linux,
+	// locked-thread CFRunLoop on macOS) that ctx cancellation cannot reach;
+	// Close stops it from outside (on macOS bounded by the run loop's 1 s
+	// wakeup). A failed close leaves that goroutine running, and the caller may
+	// re-watch, so a leak would stack watchers.
 	defer func() {
 		if err := w.Close(); err != nil {
 			slog.Warn("hid watcher close failed", "error", err)

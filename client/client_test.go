@@ -24,13 +24,13 @@ import (
 
 const clientTestToken = "client-test-token"
 
-func startTLSTestServer(t *testing.T, s *server.Server, token string) *httptest.Server {
+func startTLSHandler(t *testing.T, h http.Handler, token string) *httptest.Server {
 	t.Helper()
 	tlsCfg, err := identity.ServerTLSConfig(token)
 	if err != nil {
 		t.Fatalf("ServerTLSConfig: %v", err)
 	}
-	srv := httptest.NewUnstartedServer(s.Handler())
+	srv := httptest.NewUnstartedServer(h)
 	srv.TLS = tlsCfg
 	srv.StartTLS()
 	return srv
@@ -41,7 +41,7 @@ func newClientTestServer(t *testing.T) (*server.Server, *httptest.Server) {
 	statePath := filepath.Join(t.TempDir(), "state.json")
 	s := server.NewServer(statePath, clientTestToken)
 	s.SetWaitTimeout(300 * time.Millisecond)
-	return s, startTLSTestServer(t, s, clientTestToken)
+	return s, startTLSHandler(t, s.Handler(), clientTestToken)
 }
 
 func newTestClient(t *testing.T, token string) *client.Client {
@@ -75,12 +75,12 @@ func TestClientClaimForce(t *testing.T) {
 		t.Fatal("expected changed=true")
 	}
 
-	state, err := c.State(context.Background(), baseFromURL(t, srv.URL))
+	st, err := c.State(context.Background(), baseFromURL(t, srv.URL))
 	if err != nil {
 		t.Fatalf("state: %v", err)
 	}
-	if state.Owner != "mac" || state.Epoch != 1 {
-		t.Fatalf("state after claim: %+v", state)
+	if st.Owner != "mac" || st.Epoch != 1 {
+		t.Fatalf("state after claim: %+v", st)
 	}
 }
 
@@ -165,15 +165,15 @@ func TestClientState(t *testing.T) {
 	defer srv.Close()
 
 	c := newTestClient(t, clientTestToken)
-	state, err := c.State(context.Background(), baseFromURL(t, srv.URL))
+	st, err := c.State(context.Background(), baseFromURL(t, srv.URL))
 	if err != nil {
 		t.Fatalf("state: %v", err)
 	}
-	if state.ServerID == "" {
+	if st.ServerID == "" {
 		t.Fatal("expected non-empty server_id")
 	}
-	if state.Epoch != 0 {
-		t.Fatalf("initial epoch should be 0, got %d", state.Epoch)
+	if st.Epoch != 0 {
+		t.Fatalf("initial epoch should be 0, got %d", st.Epoch)
 	}
 }
 
@@ -182,9 +182,8 @@ func TestClientWrongSecret(t *testing.T) {
 	defer srv.Close()
 
 	base := baseFromURL(t, srv.URL)
-	// A client holding a different secret derives a different trust root, so
-	// the TLS handshake fails before any request reaches the token check
-	// (SPEC §9).
+	// A client holding a different secret derives a different trust root and
+	// client certificate, so mutual TLS fails at the handshake.
 	c := newTestClient(t, "wrong-token")
 
 	if _, err := c.Claim(context.Background(), base, "mac", true, false); err == nil {
@@ -212,21 +211,15 @@ func TestClientConnectionRefused(t *testing.T) {
 }
 
 func TestClientMalformedResponse(t *testing.T) {
-	malformed := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	malformed := startTLSHandler(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte("not json"))
-	}))
-	var err error
-	malformed.TLS, err = identity.ServerTLSConfig(clientTestToken)
-	if err != nil {
-		t.Fatalf("ServerTLSConfig: %v", err)
-	}
-	malformed.StartTLS()
+	}), clientTestToken)
 	defer malformed.Close()
 
 	c := newTestClient(t, clientTestToken)
-	_, err = c.State(context.Background(), baseFromURL(t, malformed.URL))
+	_, err := c.State(context.Background(), baseFromURL(t, malformed.URL))
 	if err == nil {
 		t.Fatal("expected error for malformed JSON")
 	}
@@ -236,20 +229,14 @@ func TestClientMalformedResponse(t *testing.T) {
 }
 
 func TestClientNonJSONErrorBody(t *testing.T) {
-	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := startTLSHandler(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusBadRequest)
 		_, _ = fmt.Fprint(w, "plain text error")
-	}))
-	var err error
-	server.TLS, err = identity.ServerTLSConfig(clientTestToken)
-	if err != nil {
-		t.Fatalf("ServerTLSConfig: %v", err)
-	}
-	server.StartTLS()
-	defer server.Close()
+	}), clientTestToken)
+	defer srv.Close()
 
 	c := newTestClient(t, clientTestToken)
-	_, err = c.Claim(context.Background(), baseFromURL(t, server.URL), "mac", false, false)
+	_, err := c.Claim(context.Background(), baseFromURL(t, srv.URL), "mac", false, false)
 	if err == nil {
 		t.Fatal("expected error")
 	}

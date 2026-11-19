@@ -2,8 +2,9 @@
 //
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-// screen_ioav_darwin_test.go: the IOKit bindings resolve (SPEC §5.6). Binding
-// is dlopen and dlsym only: no display is opened and nothing reaches the bus.
+// screen_ioav_darwin_test.go: verifies that CoreFoundation and IOKit
+// IOAVService bindings resolve via purego. Binding runs dlopen and dlsym only;
+// no display is opened and no I²C traffic is sent.
 
 package screen
 

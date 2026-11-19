@@ -2,8 +2,7 @@
 //
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-// watcher.go: the /state + /wait watcher — resolve/backoff outer layer and
-// one-session long-poll inner layer (SPEC §5.4.3, §5.4.5).
+// watcher.go: /state + /wait watcher (discovery/backoff and long-poll).
 
 package agent
 
@@ -18,10 +17,11 @@ import (
 )
 
 const (
-	// stateTimeout bounds GET /state when resolving or re-validating a server.
+	// stateTimeout bounds one GET /state request when resolving or refreshing
+	// server state.
 	stateTimeout = 5 * time.Second
-	// waitTimeout bounds one GET /wait long-poll. It must be larger than the
-	// client's internal timeout so the server fires first.
+	// waitTimeout bounds one GET /wait long-poll. Must exceed
+	// client.WaitClientTimeout so the server's 204 fires before we cancel.
 	waitTimeout = 65 * time.Second
 )
 
@@ -48,7 +48,7 @@ func (a *agent) watch(ctx context.Context, stateCh chan<- *state.ServerState) er
 			continue
 		}
 		// A successful /state proves the coordinator is reachable; only now
-		// does the backoff reset (SPEC §5.4.3).
+		// does the reconnect backoff reset.
 		b.reset()
 		a.cfg.Resolver.Save(base)
 		if !a.sendState(ctx, stateCh, st) {
@@ -74,7 +74,9 @@ func (a *agent) watch(ctx context.Context, stateCh chan<- *state.ServerState) er
 // that should tear down this session. Cancellation returns ctx.Err().
 func (a *agent) poll(ctx context.Context, stateCh chan<- *state.ServerState, base string, epoch int64, b *backoff) error {
 	for {
-		// Wall-only start so sleep detection compares wall-clock progress.
+		// Strip the monotonic clock reading so time.Since measures wall-clock
+		// elapsed time; a jump exceeding 2*client.WaitClientTimeout implies
+		// the host slept through the long-poll and should re-resolve at once.
 		start := time.Now().Round(0)
 		woke, err := a.clientWait(ctx, base, epoch)
 		if ctx.Err() != nil {
@@ -108,10 +110,9 @@ func (a *agent) poll(ctx context.Context, stateCh chan<- *state.ServerState, bas
 	}
 }
 
-// connectServer ranges over Resolver.Resolve's candidates and returns the base
-// and state of the first whose /state answers. ok is false when the sequence
-// ended without a working candidate — for explicit/env sources after one
-// candidate, for mDNS only when ctx is done (SPEC §5.1, §8).
+// connectServer tries Resolver.Resolve's candidates until one answers
+// GET /state. ok is false when candidates run out (after one for explicit/env
+// sources, or on ctx cancellation for mDNS).
 func (a *agent) connectServer(ctx context.Context) (base string, st *state.ServerState, ok bool) {
 	for base := range a.cfg.Resolver.Resolve(ctx, a.cfg.ExplicitServer, a.cfg.KeyFP) {
 		st, err := a.clientState(ctx, base)

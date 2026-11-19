@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-// state.go: the /state wire type and atomic JSON persistence (SPEC §6.4, §7).
+// state.go: coordinator/agent wire types and atomic JSON persistence.
 
 package state
 
@@ -16,7 +16,8 @@ import (
 	"time"
 )
 
-// Assignment kinds: what a take names (SPEC §4.3, §7).
+// Assignment kinds identify what a take targets: a shared monitor or a HID
+// peripheral.
 const (
 	KindScreen = "screen"
 	KindHID    = "hid"
@@ -40,13 +41,14 @@ func ParseAssignmentKey(s string) (AssignmentKey, bool) {
 }
 
 // Seq identifies one recording of an assignment: the server sets it to the
-// epoch at which it recorded the take. Clients compare it for equality only
-// (SPEC §7).
+// epoch at which it recorded the take. Clients treat it as opaque and compare
+// for equality only, because a restored or reset server state file can move
+// epochs backwards.
 type Seq int64
 
-// Assignment is the server's record of the last take of one name (SPEC §7). No
-// field is omitted when empty: a client decoding into a reused struct must not
-// keep a stale value.
+// Assignment is the server's record of the last take for one (kind, name). No
+// field uses omitempty: every field is always encoded so a client decoding into
+// a reused struct cannot retain a stale value.
 type Assignment struct {
 	Kind     string `json:"kind"`
 	Name     string `json:"name"`
@@ -64,7 +66,7 @@ type Assignment struct {
 }
 
 // Key returns the assignment's identity.
-func (h Assignment) Key() AssignmentKey { return AssignmentKey{h.Kind, h.Name} }
+func (a Assignment) Key() AssignmentKey { return AssignmentKey{a.Kind, a.Name} }
 
 // Take is one item of a POST /take request: what the owner asks to come to it.
 type Take struct {
@@ -86,9 +88,10 @@ type Arrival struct {
 	Seq  Seq    `json:"seq"`
 }
 
-// ServerState is the wire format of GET /state and of a /wait wake, and the
-// reconciler's input (SPEC §11.3). Clients treat Epoch, Activation and every
-// Seq as opaque: adopt them, compare for equality only (SPEC §7).
+// ServerState is the JSON wire format of GET /state and the input to the
+// agent's state machine. Clients treat Epoch, Activation, and every Seq as
+// opaque — adopt whatever the server returns and compare for equality only,
+// since a restored or reset state.json can move them backwards.
 type ServerState struct {
 	Owner      string          `json:"owner"`
 	Epoch      int64           `json:"epoch"`
@@ -100,9 +103,9 @@ type ServerState struct {
 	Assignments []Assignment `json:"assignments"`
 }
 
-// OwnerState is the server's persisted state (SPEC §5.2 --state, §7). Each
-// assignment carries the activation it was taken under: the server needs it for
-// the idempotence rule and clients never see it.
+// OwnerState is the coordinator's persisted state (state.json). Each stored
+// assignment keeps the activation it was taken under so a restarted agent can
+// re-post takes idempotently; clients never see that field on the wire.
 type OwnerState struct {
 	Owner       string             `json:"owner"`
 	Epoch       int64              `json:"epoch"`
@@ -111,16 +114,15 @@ type OwnerState struct {
 	Assignments []StoredAssignment `json:"assignments"`
 }
 
-// StoredAssignment is a Assignment as persisted, with the activation it was
-// taken under.
+// StoredAssignment is an Assignment as persisted on disk, paired with the
+// activation under which it was taken.
 type StoredAssignment struct {
 	Assignment
 	Activation int64 `json:"activation"`
 }
 
-// AgentState is the agent's persisted record of what it handled (SPEC §4.3
-// agent.json): the ownership whose commands last ran, and the seq of each
-// assignment last handled.
+// AgentState is the agent's persisted record (agent.json): the ownership whose
+// commands last ran, and the seq of each assignment last handled.
 type AgentState struct {
 	HandledOwner      string `json:"handled_owner"`
 	HandledActivation int64  `json:"handled_activation"`
@@ -128,10 +130,10 @@ type AgentState struct {
 	HandledSeqs map[string]Seq `json:"handled_seqs"`
 }
 
-// Load reads path into v. A missing file is not an error: v is left
-// untouched (fresh install). On any other error the caller must discard v
-// (it may be partially decoded) and start from the zero value (SPEC §6.4:
-// a truncated state file after a power cut must not crash-loop the service).
+// Load reads JSON from path into v. A missing file is not an error: v is left
+// untouched (fresh install). On any other error (such as a truncated or corrupt
+// state file after a power cut), the caller must discard v (it may be partially
+// decoded) and start from the zero value so the service does not crash-loop.
 func Load(path string, v any) error {
 	data, err := os.ReadFile(path)
 	if errors.Is(err, fs.ErrNotExist) {
@@ -143,8 +145,9 @@ func Load(path string, v any) error {
 	return json.Unmarshal(data, v)
 }
 
-// Save writes v to path atomically: temp file in the same directory,
-// fsync, rename (SPEC §6.4).
+// Save writes v as JSON to path atomically and crash-durably: write to a temp
+// file in the same directory, fsync the file, rename over path, and fsync the
+// parent directory.
 func Save(path string, v any) error {
 	data, err := json.Marshal(v)
 	if err != nil {

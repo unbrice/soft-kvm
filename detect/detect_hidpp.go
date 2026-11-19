@@ -2,15 +2,16 @@
 //
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-// detect_hidpp.go: the receiver-link detector and the --trigger parser that
-// routes each entry to its detector (SPEC §6.1).
+// detect_hidpp.go: the receiver-link trigger detector and the --trigger parser
+// that routes each declared trigger name to the appropriate watcher.
 //
-// A device paired through a Logitech receiver never produces a HID attach on
-// Linux: hid-logitech-dj creates one child HID node per *paired slot*, and
-// that node lives as long as the pairing does, not as long as the device is
-// linked. Easy-Switch moves the radio link, not the pairing, so the node
-// never appears or disappears. The receiver announces the link change
-// instead — that is what this detector listens to.
+// A device paired through a plugged-in Logitech receiver never produces a HID
+// attach/detach event on Linux when switched with Easy-Switch: hid-logitech-dj
+// creates one child HID node per paired slot, and that node stays alive for as
+// long as the pairing exists, not as long as the radio link is active.
+// Easy-Switch moves the radio link without changing the pairing, so the
+// receiver's unsolicited HID++ 1.0 device-connection (0x41) notification is
+// what signals link changes instead.
 
 package detect
 

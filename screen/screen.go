@@ -2,9 +2,7 @@
 //
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-// screen.go: screen declarations and the VCP:SRC=VAL wire form — input
-// aliases, the mapping tables and the checks both backends share (SPEC §5.6).
-// The per-OS files write the monitor: ddcutil on Linux, IOAVService on macOS.
+// screen.go: screen declarations, VCP tables, VCP:SRC=VAL wire form, and DDC/EDID helpers.
 
 package screen
 
@@ -74,8 +72,8 @@ var standard = &Table{
 	},
 }
 
-// lg is LG's private side channel: firmware that ignores 0x60 writes honours
-// 0xF4 sent from source address 0x50 (SPEC §5.6).
+// lg is LG's vendor-specific input-switch channel: firmware that ignores
+// standard MCCS 0x60 writes honours VCP 0xF4 sent from I²C source address 0x50.
 var lg = &Table{
 	Name:   "lg",
 	VCP:    0xF4,
@@ -142,13 +140,16 @@ func tableByName(name string) *Table {
 	return nil
 }
 
-// ErrNoDisplay means no attached monitor carries the name: there is nothing to
-// move on this host, which is not a failure (SPEC §4.3).
+// ErrNoDisplay reports that no attached monitor carries the requested EDID
+// name. Because every non-assignee host attempts a screen give-away, a missing
+// monitor simply means there is nothing to move on this host, not a failure.
 var ErrNoDisplay = errors.New("no attached monitor of that name")
 
-// Write is one DDC/CI Set VCP Feature: the feature, the I²C source address it
-// is sent from and the value. Its text form VCP:SRC=VAL, three hex bytes, is
-// what travels in a take (SPEC §5.6).
+// Write is one DDC/CI Set VCP Feature operation: the VCP feature code, the
+// I²C source address it is sent from, and the byte value to write. Its text
+// form is VCP:SRC=VAL (three two-digit hex bytes, e.g. F4:50=D1), which travels
+// on the wire in a screen take so the writing host needs no vendor table for
+// another host's port.
 type Write struct{ VCP, Source, Value uint8 }
 
 // ParseWrite reads the VCP:SRC=VAL wire form: exactly three two-digit hex
@@ -188,9 +189,9 @@ func (w Write) String() string {
 	return fmt.Sprintf("%02X:%02X=%02X", w.VCP, w.Source, w.Value)
 }
 
-// IsValid reports whether some table writes this feature from this source,
-// whatever the value: a take cannot reach factory reset (0x04) or power (0xD6)
-// (SPEC §5.6, §9).
+// IsValid reports whether a built-in table writes this (VCP, Source) pair,
+// regardless of Value: allowlists input switching so a wire take cannot reach
+// dangerous features like factory reset (0x04) or power (0xD6).
 func (w Write) IsValid() bool {
 	for _, t := range tables {
 		if t.VCP == w.VCP && t.source() == w.Source {
@@ -236,8 +237,8 @@ func (t *Table) source() uint8 {
 	return ddcHost
 }
 
-// Declaration is a parsed `--declare-screen 'NAME INPUT [TABLE]'`: the monitor
-// named Name shows this host on the port Write selects (SPEC §5.6).
+// Declaration is a parsed `--declare-screen 'NAME INPUT [TABLE]'` flag: the
+// monitor with EDID name Name shows this host on the input selected by Write.
 type Declaration struct {
 	Name  string
 	Write Write
@@ -245,7 +246,8 @@ type Declaration struct {
 
 const declarationUsage = "want NAME INPUT [TABLE]"
 
-// maxNameRunes bounds a declared name, as the server does (SPEC §7).
+// maxNameRunes caps a declared monitor name to match the coordinator's
+// assignment validation limit.
 const maxNameRunes = 64
 
 // ParseDeclaration validates the words of a screen declaration. NAME is the
@@ -304,7 +306,7 @@ func pickByName(names []string, name string) (int, error) {
 // Display is one DDC-capable monitor `detect` found.
 type Display struct {
 	Mfg   string // EDID manufacturer ID, e.g. GSM
-	Model string // the name display=MATCH selects it by
+	Model string // EDID product name used by --declare-screen and --display-match
 	// Input is the monitor's current Input Source value — this host's own
 	// port, since it is the one on screen. InputOK is false when unread, and
 	// InputErr says why.
@@ -372,12 +374,32 @@ func parseDetect(out []byte) (displays, unreachable []Display) {
 	return displays, unreachable
 }
 
-// DDC/CI for a backend that speaks it in-process (SPEC §5.6). The I²C call
-// itself sends the source address first; the frames below follow it.
+// DDC/CI wire protocol and EDID constants for in-process I²C backends (macOS
+// IOAVService) and EDID parsing on both OSes. On DDC/CI requests, the I²C
+// write sends the 7-bit chip address and source byte first; the frames built
+// below follow the source byte.
 const (
-	ddcAddr  = 0x37 // the monitor's DDC/CI I²C address
-	ddcHost  = 0x51 // the standard host source address
-	edidAddr = 0x50 // the EDID's I²C address
+	ddcAddr  = 0x37 // monitor's 7-bit DDC/CI I²C address (8-bit write address 0x6E)
+	ddcHost  = 0x51 // standard host source address in DDC/CI requests
+	edidAddr = 0x50 // monitor's 7-bit EDID EEPROM I²C address
+
+	ddcReplyDest   = 0x50 // implicit host destination address covered by reply checksums
+	ddcLengthFlag  = 0x80 // bit 7 marks a DDC/CI length byte; low 7 bits hold payload length
+	ddcNullReplyCS = 0xBE // checksum of a zero-length null reply (0x50 ^ 0x6E ^ 0x80)
+
+	ddcOpGetVCP      = 0x01
+	ddcOpGetVCPReply = 0x02
+	ddcOpSetVCP      = 0x03
+
+	// Get VCP Feature reply is 11 bytes:
+	// [0]=0x6E (src), [1]=0x88 (len=8), [2]=0x02 (opcode), [3]=result (0=ok),
+	// [4]=VCP, [5]=type, [6..7]=max (MH,ML), [8..9]=current (SH,SL), [10]=XOR checksum.
+	ddcVCPReplySize    = 11
+	ddcVCPReplyLenByte = ddcLengthFlag | 8
+
+	edidBlockSize      = 128
+	edidHeader         = "\x00\xff\xff\xff\xff\xff\xff\x00"
+	edidTagProductName = 0xFC
 )
 
 // errNoReply is a read that brought nothing back from the monitor: it no
@@ -385,17 +407,18 @@ const (
 var errNoReply = errors.New("no DDC/CI reply")
 
 // getVCPRequest frames a Get VCP Feature request for vcp, sent from src.
-func getVCPRequest(src, vcp uint8) []byte { return ddcFrame(src, 0x01, vcp) }
+func getVCPRequest(src, vcp uint8) []byte { return ddcFrame(src, ddcOpGetVCP, vcp) }
 
 // setVCPRequest frames a Set VCP Feature request writing value to vcp.
 func setVCPRequest(src, vcp uint8, value uint16) []byte {
-	return ddcFrame(src, 0x03, vcp, byte(value>>8), byte(value))
+	return ddcFrame(src, ddcOpSetVCP, vcp, byte(value>>8), byte(value))
 }
 
-// ddcFrame lays out a host message after its source byte: the length, the
-// payload, and a checksum that also covers the two addresses.
+// ddcFrame lays out a host message after its source byte: the length byte
+// (0x80 | len(payload)), the payload, and an XOR checksum covering the 8-bit
+// write address (0x6E), the source byte, the length byte, and the payload.
 func ddcFrame(src uint8, payload ...byte) []byte {
-	msg := append([]byte{0x80 | byte(len(payload))}, payload...)
+	msg := append([]byte{ddcLengthFlag | byte(len(payload))}, payload...)
 	sum := byte(ddcAddr<<1) ^ src
 	for _, b := range msg {
 		sum ^= b
@@ -403,28 +426,29 @@ func ddcFrame(src uint8, payload ...byte) []byte {
 	return append(msg, sum)
 }
 
-// parseVCPReply reads the current value out of the 11-byte reply to a Get
-// VCP Feature request for vcp.
+// parseVCPReply reads the 16-bit current value (SH<<8 | SL) out of the 11-byte
+// Get VCP Feature reply for vcp.
 func parseVCPReply(reply []byte, vcp uint8) (uint16, error) {
-	if len(reply) < 11 || reply[0] != ddcAddr<<1 {
+	if len(reply) < ddcVCPReplySize || reply[0] != ddcAddr<<1 {
 		return 0, errNoReply
 	}
-	// A null message, what this LG answers once it shows another input:
-	// nothing to report, which ddcutil counts as no response too.
-	if reply[1] == 0x80 && reply[2] == 0xBE {
+	// A null message (length 0x80, checksum 0xBE) is what LG firmware answers
+	// once it shows another input: nothing to report, which ddcutil also treats
+	// as no response.
+	if reply[1] == ddcLengthFlag && reply[2] == ddcNullReplyCS {
 		return 0, fmt.Errorf("%w: null message", errNoReply)
 	}
-	// On this M4 Pro the length byte of a VCP reply has come back as 0x51,
-	// with a checksum that still covers the 0x88 the length must be: check
-	// against that length, not the byte read.
-	sum := byte(0x50) ^ reply[0] ^ 0x88
+	// On Apple Silicon (measured on M4 Pro), the length byte of a VCP reply can
+	// come back as 0x51 while the checksum still covers the expected 0x88:
+	// verify against ddcVCPReplyLenByte rather than reply[1].
+	sum := byte(ddcReplyDest) ^ reply[0] ^ ddcVCPReplyLenByte
 	for _, b := range reply[2:10] {
 		sum ^= b
 	}
 	switch {
 	case sum != reply[10]:
 		return 0, fmt.Errorf("DDC/CI reply % x: bad checksum", reply)
-	case reply[2] != 0x02 || reply[4] != vcp:
+	case reply[2] != ddcOpGetVCPReply || reply[4] != vcp:
 		return 0, fmt.Errorf("DDC/CI reply % x: not about VCP %#02x", reply, vcp)
 	case reply[3] != 0:
 		return 0, fmt.Errorf("DDC/CI reply % x: VCP %#02x unsupported", reply, vcp)
@@ -432,23 +456,25 @@ func parseVCPReply(reply []byte, vcp uint8) (uint16, error) {
 	return uint16(reply[8])<<8 | uint16(reply[9]), nil
 }
 
-// parseEDID reads the manufacturer and the monitor name out of an EDID base
-// block. ok is false when edid is not one: wrong header, length or checksum.
+// parseEDID reads the PnP manufacturer ID and monitor product name out of a
+// 128-byte EDID base block. ok is false when edid has an invalid header,
+// length, or checksum.
 func parseEDID(edid []byte) (mfg, name string, ok bool) {
-	if len(edid) < 128 || string(edid[:8]) != "\x00\xff\xff\xff\xff\xff\xff\x00" {
+	if len(edid) < edidBlockSize || string(edid[:8]) != edidHeader {
 		return "", "", false
 	}
 	var sum byte
-	for _, b := range edid[:128] {
+	for _, b := range edid[:edidBlockSize] {
 		sum += b
 	}
 	if sum != 0 {
 		return "", "", false
 	}
-	// Four 18-byte descriptors follow the timings; tag 0xFC is the name:
-	// thirteen bytes, ended by a newline and padded with spaces.
+	// Four 18-byte descriptor blocks start at byte 54; a leading 0x00, 0x00
+	// marks a display descriptor, and tag 0xFC holds up to 13 ASCII bytes of
+	// product name terminated by a newline and padded with spaces.
 	for d := 54; d < 126; d += 18 {
-		if edid[d] == 0 && edid[d+1] == 0 && edid[d+3] == 0xFC {
+		if edid[d] == 0 && edid[d+1] == 0 && edid[d+3] == edidTagProductName {
 			name, _, _ = strings.Cut(string(edid[d+5:d+18]), "\n")
 			name = strings.TrimRight(name, " ")
 		}
@@ -456,8 +482,8 @@ func parseEDID(edid []byte) (mfg, name string, ok bool) {
 	return pnpID(uint16(edid[8])<<8 | uint16(edid[9])), name, true
 }
 
-// pnpID decodes an EDID manufacturer ID: three letters of five bits each, 'A'
-// as 1, so 0x1E6D is GSM. It returns "" for 0, a display that names none.
+// pnpID decodes a big-endian EDID manufacturer ID: three 5-bit letters where
+// 'A' is 1 (0x1E6D → "GSM"). Returns "" for 0.
 func pnpID(code uint16) string {
 	if code == 0 {
 		return ""

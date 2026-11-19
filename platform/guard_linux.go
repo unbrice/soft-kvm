@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-// Linux guard: the always-on desktop has no guards (SPEC §6.2).
+// guard_linux.go: no-op switching guard for always-on Linux hosts.
 
 package platform
 

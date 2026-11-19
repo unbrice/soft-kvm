@@ -2,9 +2,9 @@
 //
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-// agent_test.go: wiring tests for the agent loop (SPEC §11.3, §11.4). The
-// decider is real; the detector, guard, runner and the screen and device
-// seams are fakes; the server is real under httptest.
+// agent_test.go: wiring tests for the agent loop. The decider is real; the
+// detector, guard, runner, and screen/device seams are fakes; the coordinator
+// server is real under httptest.
 
 package agent
 
@@ -175,7 +175,7 @@ func agentDeciderConfig(id string) *model.DeciderConfig {
 	}
 }
 
-func agentTestConfig(t *testing.T, base, statePath string, s *server.Server, det Detector, guard Guard, runner Runner) Config {
+func agentTestConfig(t *testing.T, base, statePath string, det Detector, guard Guard, runner Runner) Config {
 	t.Helper()
 	return Config{
 		ID:             "linux",
@@ -221,7 +221,7 @@ func TestAgentAttachClaims(t *testing.T) {
 	runner := &recordingRunner{}
 	guard := &fakeGuard{ok: true}
 	statePath := filepath.Join(t.TempDir(), "agent.json")
-	cfg := agentTestConfig(t, base, statePath, s, det, guard, runner.run)
+	cfg := agentTestConfig(t, base, statePath, det, guard, runner.run)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -273,8 +273,8 @@ func TestAgentDeactivationPath(t *testing.T) {
 
 	det := newFakeDetector()
 	runner := &recordingRunner{}
-	cfg := agentTestConfig(t, base, statePath, s, det, &fakeGuard{ok: true}, runner.run)
-	// A second command (e.g. a notification) runs after the first.
+	cfg := agentTestConfig(t, base, statePath, det, &fakeGuard{ok: true}, runner.run)
+	// Every deactivation command runs when ownership leaves.
 	cfg.Decider.OnDeactivation = append(cfg.Decider.OnDeactivation, []string{"switch", "usb"})
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -293,8 +293,8 @@ func TestAgentDeactivationPath(t *testing.T) {
 	}
 }
 
-// Ownership coming to this host runs --on-activation, and only that: the
-// deactivation commands are for the host that is left (SPEC §4.3).
+// Ownership coming to this host runs --on-activation, and only that;
+// --on-deactivation commands are for the host losing ownership.
 func TestAgentActivationPath(t *testing.T) {
 	s, srv := newAgentTestServer(t)
 	defer srv.Close()
@@ -306,7 +306,7 @@ func TestAgentActivationPath(t *testing.T) {
 
 	det := newFakeDetector()
 	runner := &recordingRunner{}
-	cfg := agentTestConfig(t, base, statePath, s, det, &fakeGuard{ok: true}, runner.run)
+	cfg := agentTestConfig(t, base, statePath, det, &fakeGuard{ok: true}, runner.run)
 	cfg.Decider.OnActivation = [][]string{{"activate", "cmd"}, {"activate", "usb"}}
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -324,8 +324,8 @@ func TestAgentActivationPath(t *testing.T) {
 	}
 }
 
-// `activate` against the current owner re-runs its -A commands, and an
-// attach-driven claim does not (SPEC §4.3).
+// An explicit retake against the current owner bumps activation and re-runs
+// its -A commands, whereas an attach-driven idempotent claim does not.
 func TestAgentReactivation(t *testing.T) {
 	s, srv := newAgentTestServer(t)
 	defer srv.Close()
@@ -337,7 +337,7 @@ func TestAgentReactivation(t *testing.T) {
 
 	det := newFakeDetector()
 	runner := &recordingRunner{}
-	cfg := agentTestConfig(t, base, statePath, s, det, &fakeGuard{ok: true}, runner.run)
+	cfg := agentTestConfig(t, base, statePath, det, &fakeGuard{ok: true}, runner.run)
 	cfg.Decider.OnActivation = [][]string{{"activate", "cmd"}}
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -360,7 +360,7 @@ func TestAgentReactivation(t *testing.T) {
 }
 
 // A retry re-runs only the commands that failed: the peripheral the second
-// command already moved must not be chased again (SPEC §4.3).
+// command already moved must not be chased again.
 func TestAgentRetryRunsOnlyFailedCommands(t *testing.T) {
 	s, srv := newAgentTestServer(t)
 	defer srv.Close()
@@ -374,7 +374,7 @@ func TestAgentRetryRunsOnlyFailedCommands(t *testing.T) {
 	// Attempt 1: switch display fails, switch usb succeeds. Attempt 2: switch
 	// display succeeds.
 	runner := &recordingRunner{fails: map[string][]error{"switch display": {errors.New("monitor still here")}}}
-	cfg := agentTestConfig(t, base, statePath, s, det, &fakeGuard{ok: true}, runner.run)
+	cfg := agentTestConfig(t, base, statePath, det, &fakeGuard{ok: true}, runner.run)
 	cfg.Decider.OnDeactivation = [][]string{{"switch", "display"}, {"switch", "usb"}}
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -393,8 +393,8 @@ func TestAgentRetryRunsOnlyFailedCommands(t *testing.T) {
 	}
 }
 
-// take-screen and take-hid are built in: they post this host's declarations
-// and are never exec'd as programs (SPEC §5.4).
+// take-screen and take-hid are built-in -A commands: they post this host's
+// declarations via POST /take and are never exec'd as child processes.
 func TestAgentTakeCommandsAreBuiltIn(t *testing.T) {
 	s, srv := newAgentTestServer(t)
 	defer srv.Close()
@@ -405,7 +405,7 @@ func TestAgentTakeCommandsAreBuiltIn(t *testing.T) {
 	seedOwner(t, base, "other", statePath, "other")
 
 	runner := &recordingRunner{}
-	cfg := agentTestConfig(t, base, statePath, s, newFakeDetector(), &fakeGuard{ok: true}, runner.run)
+	cfg := agentTestConfig(t, base, statePath, newFakeDetector(), &fakeGuard{ok: true}, runner.run)
 	cfg.Decider.OnActivation = [][]string{{"take-screen"}, {"take-hid"}, {"after", "takes"}}
 	cfg.Screens = []screen.Declaration{{Name: "LG HDR WQHD", Write: screen.Write{VCP: 0xF4, Source: 0x50, Value: 0xD0}}}
 	cfg.HIDs = []hidpp.Declaration{
@@ -442,15 +442,15 @@ func TestAgentTakeCommandsAreBuiltIn(t *testing.T) {
 	}
 }
 
-// A take under an activation that is no longer current is refused, and the
-// command fails (SPEC §4.3).
+// A take carrying an activation that is no longer current is rejected by the
+// server with 409 (client.ErrNotOwner), failing the take command.
 func TestAgentTakeUnderStaleActivationFails(t *testing.T) {
 	s, srv := newAgentTestServer(t)
 	defer srv.Close()
 	base := agentTestBase(t, srv.URL)
 	seedOwner(t, base, "linux", filepath.Join(t.TempDir(), "agent.json"), "linux")
 
-	cfg := agentTestConfig(t, base, filepath.Join(t.TempDir(), "agent.json"), s, newFakeDetector(), &fakeGuard{ok: true}, (&recordingRunner{}).run)
+	cfg := agentTestConfig(t, base, filepath.Join(t.TempDir(), "agent.json"), newFakeDetector(), &fakeGuard{ok: true}, (&recordingRunner{}).run)
 	cfg.Screens = []screen.Declaration{{Name: "LG", Write: screen.Write{VCP: 0x60, Source: 0x51, Value: 0x0F}}}
 	a := &agent{cfg: cfg, results: make(chan model.Observation, 1)}
 
@@ -500,7 +500,7 @@ func TestAgentStartupWithAttachedTriggerHoldsGiveAway(t *testing.T) {
 	defer cancel()
 
 	// Start mac first so s.Live["mac"] is true when linux connects.
-	mac := agentTestConfig(t, base, macState, s, newFakeDetector(), &fakeGuard{ok: true}, (&recordingRunner{}).run)
+	mac := agentTestConfig(t, base, macState, newFakeDetector(), &fakeGuard{ok: true}, (&recordingRunner{}).run)
 	mac.ID = "mac"
 	mac.Decider = agentDeciderConfig("mac")
 	mac.Decider.OnDeactivation = nil
@@ -513,7 +513,7 @@ func TestAgentStartupWithAttachedTriggerHoldsGiveAway(t *testing.T) {
 	linuxDet.initialAttached = true
 	linuxSeams := &fakeSeams{sendHere: true}
 	linuxRunner := &recordingRunner{}
-	linux := agentTestConfig(t, base, linuxState, s, linuxDet, &fakeGuard{ok: true}, linuxRunner.run)
+	linux := agentTestConfig(t, base, linuxState, linuxDet, &fakeGuard{ok: true}, linuxRunner.run)
 	linux.Decider.OnActivation = [][]string{{"take-screen"}, {"take-hid"}}
 	linux.Screens = []screen.Declaration{{Name: "LG HDR WQHD", Write: screen.Write{VCP: 0xF4, Source: 0x50, Value: 0xD0}}}
 	linux.HIDs = []hidpp.Declaration{{Name: "keyboard", Target: hidpp.Target{VID: 0x046d, PID: 0xc548, Slot: 1}, Channel: 1}}
@@ -669,8 +669,8 @@ func TestGiveAwayAssignment(t *testing.T) {
 	}
 }
 
-// A hung write is killed by --switch-timeout and reported as a failure, so one
-// stuck monitor cannot freeze the agent (SPEC §4.3).
+// A hung write is cancelled by --switch-timeout and reported as
+// errSwitchTimeout, so one stuck monitor cannot freeze the agent.
 func TestGiveAwayAssignmentTimesOut(t *testing.T) {
 	f := &fakeSeams{hang: true}
 	a := &agent{cfg: Config{WriteScreen: f.writeScreen, SwitchTimeout: 30 * time.Millisecond}}
@@ -789,7 +789,7 @@ func TestAgentPeripheralRetriesDuringSlowScreen(t *testing.T) {
 	var screenStarted atomic.Bool
 	var sendAttempts atomic.Int32
 
-	cfg := agentTestConfig(t, base, linuxState, s, newFakeDetector(), &fakeGuard{ok: true}, (&recordingRunner{}).run)
+	cfg := agentTestConfig(t, base, linuxState, newFakeDetector(), &fakeGuard{ok: true}, (&recordingRunner{}).run)
 	cfg.Decider.RetrySpacing = 20 * time.Millisecond
 	cfg.HIDs = []hidpp.Declaration{{Name: "mouse", Target: hidpp.Target{VID: 0x046d, PID: 0xc548, Slot: 5}, Channel: 1}}
 	cfg.WriteScreen = func(ctx context.Context, _ screen.Write, _ string) error {
@@ -833,10 +833,10 @@ func TestAgentPeripheralRetriesDuringSlowScreen(t *testing.T) {
 	})
 }
 
-// The whole handover, with two real agents on a real server: the Mac claims,
-// Linux deactivates and then gives away the Mac's assignments against its
-// fakes, and the Mac's arrival watcher reports the mouse once it links (SPEC
-// §4.1).
+// End-to-end handover with two real agents against a real server: the Mac
+// claims and takes screen and mouse, Linux deactivates and gives away both
+// assignments through its fakes, and the Mac's arrival watcher reports the
+// mouse once it links.
 func TestAgentHandover(t *testing.T) {
 	s, srv := newAgentTestServer(t)
 	defer srv.Close()
@@ -856,12 +856,12 @@ func TestAgentHandover(t *testing.T) {
 	linuxSeams, macSeams := &fakeSeams{sendHere: true}, &fakeSeams{}
 	linuxRunner, macRunner := &recordingRunner{}, &recordingRunner{}
 
-	linux := agentTestConfig(t, base, linuxState, s, newFakeDetector(), &fakeGuard{ok: true}, linuxRunner.run)
+	linux := agentTestConfig(t, base, linuxState, newFakeDetector(), &fakeGuard{ok: true}, linuxRunner.run)
 	linux.Decider.OnDeactivation = [][]string{{"notify", "left"}}
 	linux.WriteScreen, linux.SendHID, linux.HIDPresent = linuxSeams.writeScreen, linuxSeams.sendHID, linuxSeams.here
 	linux.HIDs = []hidpp.Declaration{{Name: "mouse", Target: mouseOnLinux, Channel: 1}}
 
-	mac := agentTestConfig(t, base, macState, s, newFakeDetector(), &fakeGuard{ok: true}, macRunner.run)
+	mac := agentTestConfig(t, base, macState, newFakeDetector(), &fakeGuard{ok: true}, macRunner.run)
 	mac.ID = "mac"
 	mac.Decider = agentDeciderConfig("mac")
 	mac.Decider.OnDeactivation = nil
@@ -941,7 +941,7 @@ func TestArrivalWatcher(t *testing.T) {
 
 	var polls atomic.Int32
 	var present atomic.Bool
-	cfg := agentTestConfig(t, base, filepath.Join(t.TempDir(), "agent.json"), s, newFakeDetector(), &fakeGuard{ok: true}, (&recordingRunner{}).run)
+	cfg := agentTestConfig(t, base, filepath.Join(t.TempDir(), "agent.json"), newFakeDetector(), &fakeGuard{ok: true}, (&recordingRunner{}).run)
 	cfg.HIDs = []hidpp.Declaration{{Name: "mouse", Target: mouseT, Channel: 1}}
 	cfg.HIDPresent = func(_ context.Context, tg hidpp.Target) (bool, error) {
 		if tg != mouseT {
@@ -997,7 +997,7 @@ func TestArrivalWatcherGivesUp(t *testing.T) {
 	}
 
 	var polls atomic.Int32
-	cfg := agentTestConfig(t, base, filepath.Join(t.TempDir(), "agent.json"), s, newFakeDetector(), &fakeGuard{ok: true}, (&recordingRunner{}).run)
+	cfg := agentTestConfig(t, base, filepath.Join(t.TempDir(), "agent.json"), newFakeDetector(), &fakeGuard{ok: true}, (&recordingRunner{}).run)
 	cfg.HIDPresent = func(context.Context, hidpp.Target) (bool, error) { polls.Add(1); return false, nil }
 	cfg.ArrivalPoll, cfg.ArrivalFor = 10*time.Millisecond, 100*time.Millisecond
 	a := &agent{cfg: cfg, hids: map[string]hidpp.Declaration{"mouse": {Name: "mouse"}}}
@@ -1070,7 +1070,7 @@ func TestAgentGuardsDown(t *testing.T) {
 	det := newFakeDetector()
 	runner := &recordingRunner{}
 	guard := &fakeGuard{ok: false}
-	cfg := agentTestConfig(t, base, statePath, s, det, guard, runner.run)
+	cfg := agentTestConfig(t, base, statePath, det, guard, runner.run)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -1105,7 +1105,7 @@ func TestAgentSwitchTimeout(t *testing.T) {
 
 	det := newFakeDetector()
 	runner := newHungSwitchRunner()
-	cfg := agentTestConfig(t, base, statePath, s, det, &fakeGuard{ok: true}, runner.run)
+	cfg := agentTestConfig(t, base, statePath, det, &fakeGuard{ok: true}, runner.run)
 	cfg.SwitchTimeout = 50 * time.Millisecond
 
 	ctx, cancel := context.WithCancel(context.Background())

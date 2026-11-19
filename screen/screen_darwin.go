@@ -2,8 +2,7 @@
 //
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-// screen_darwin.go: the screen write over IOAVService, in-process, aimed by
-// EDID name (SPEC §4.3, §5.6).
+// screen_darwin.go: macOS DDC/CI screen backend over IOAVService, aimed by EDID name.
 
 package screen
 
@@ -59,38 +58,39 @@ func closeAll(ms []monitor) {
 	}
 }
 
-// DisplayNames lists the external monitors IOAVService reaches by EDID name,
-// "" where the EDID could not be read, and Apple's own displays left out as
-// above. The macOS guard checks it for the shared monitor's presence (SPEC
-// §6.2): an IORegistry walk and one EDID read each, no DDC/CI traffic.
+func monitorNames(ms []monitor) []string {
+	names := make([]string, len(ms))
+	for i, m := range ms {
+		names[i] = m.Model
+	}
+	return names
+}
+
+// DisplayNames lists the external monitors IOAVService reaches by EDID name
+// ("" where the EDID could not be read), excluding Apple displays. The macOS
+// guard calls this to check whether the shared monitor is attached: it does an
+// IORegistry walk and one EDID read per display with no DDC/CI traffic, taking
+// milliseconds instead of invoking system_profiler.
 func DisplayNames() ([]string, error) {
 	ms, err := monitors()
 	if err != nil {
 		return nil, err
 	}
 	defer closeAll(ms)
-	names := make([]string, len(ms))
-	for i, m := range ms {
-		names[i] = m.Model
-	}
-	return names, nil
+	return monitorNames(ms), nil
 }
 
-// Do writes w once over IOAVService to the attached monitor named name,
-// ignoring case, and never reads it back (SPEC §4.3). ErrNoDisplay means no
-// attached monitor has the name. run is unused: the DDC/CI exchange happens
-// in-process.
+// Do writes w once over IOAVService to the attached monitor named name
+// (case-insensitive) without reading Input Source back — IOAVService writes
+// have not been observed to drop silently. ErrNoDisplay means no attached
+// monitor carries name; run is unused because DDC/CI runs in-process.
 func (w Write) Do(ctx context.Context, _ Runner, name string) error {
 	ms, err := monitors()
 	if err != nil {
 		return fmt.Errorf("screen write: %w", err)
 	}
 	defer closeAll(ms)
-	names := make([]string, len(ms))
-	for i, m := range ms {
-		names[i] = m.Model
-	}
-	i, err := pickByName(names, name)
+	i, err := pickByName(monitorNames(ms), name)
 	if errors.Is(err, ErrNoDisplay) {
 		// A monitor with no name might be the one: that is not "not here".
 		for _, m := range ms {

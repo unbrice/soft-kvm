@@ -104,9 +104,9 @@ func TestWriteString(t *testing.T) {
 	}
 }
 
-// A writer accepts only the (feature, source) pairs its tables list, with any
-// value: the features next to Input Source include factory reset and power
-// (SPEC §5.6, §9).
+// A writer accepts only the (feature, source) pairs its built-in tables list,
+// with any value, preventing wire assignments from reaching dangerous VCP
+// features such as factory reset (0x04) or power mode (0xD6).
 func TestWriteIsValid(t *testing.T) {
 	cases := []struct {
 		w    Write

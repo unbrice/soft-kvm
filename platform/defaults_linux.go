@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-// Per-OS flag defaults for connect (SPEC §5.4) — Linux column.
+// defaults_linux.go: Linux flag defaults and state directory for connect.
 
 package platform
 

@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-// service_linux_test.go: validation and rendering for the service subcommand (SPEC §5.6).
+// service_linux_test.go: validation and rendering for the service subcommand.
 // These tests never touch /etc or ~/.config and never fork systemctl: they
 // exercise the pure validators and the renderers only.
 
@@ -40,8 +40,10 @@ func renderForTest(t *testing.T, tplName, bin string, args []string) string {
 	return unit
 }
 
-// TestUnitContent pins the canonical units' hardening and wiring: what
-// install serves must match what SPEC §6.4 promises.
+// TestUnitContent pins the canonical units' sandboxing and wiring: the
+// coordinator runs unprivileged with strict filesystem isolation and a
+// systemd-managed state directory, and the agent user unit attaches to
+// default.target so it can run under linger without a graphical session.
 func TestUnitContent(t *testing.T) {
 	serve := mustReadServiceFile(t, "units/soft-kvm-serve.service")
 	for _, want := range []string{
@@ -197,8 +199,8 @@ func TestConnectInstallRefusesRoot(t *testing.T) {
 	}
 }
 
-// Install refuses the argv connect would: the same declarations and the same
-// use of the built-in takes (SPEC §5.4, §5.7).
+// Install refuses the same invalid declarations and built-in take usages that
+// connect refuses.
 func TestConnectInstallValidatesWiring(t *testing.T) {
 	const screenDecl = `"LG HDR WQHD" dp1 lg`
 	ok := [][]string{

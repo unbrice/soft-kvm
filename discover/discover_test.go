@@ -35,9 +35,9 @@ func TestCacheMissing(t *testing.T) {
 	}
 }
 
-// The advertised TXT record is broadcast to the whole LAN: it must carry the
-// protocol version, the instance id and the key fingerprint — and never the
-// token (SPEC §5.1, §9).
+// The advertised TXT record is broadcast unencrypted to the whole LAN: it must
+// carry the protocol version, instance ID, and key fingerprint, and never the
+// raw token.
 func TestTXTRecord(t *testing.T) {
 	const token = "a-token-that-must-never-leak"
 	got := txtRecord("some-instance", identity.KeyFingerprint(token))

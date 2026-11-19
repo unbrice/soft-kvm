@@ -2,8 +2,11 @@
 //
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-// tls.go: TLS identity and derived client certificate from the shared secret
-// (SPEC §7, §9).
+// tls.go: deterministic mTLS identities and mDNS fingerprint from SOFTKVM_TOKEN.
+//
+// Because every peer derives identical material from the secret alone with no
+// salt, anyone observing a handshake or mDNS advertisement can test candidate
+// tokens offline; token entropy (enforced at the CLI edge) is the sole defence.
 
 package identity
 
@@ -20,35 +23,50 @@ import (
 	"time"
 )
 
-// tlsServerName is the SAN every derived certificate carries. Clients pin it
-// as ServerName, so verification succeeds regardless of the dial address.
-const tlsServerName = "soft-kvm"
+const (
+	// tlsServerName is the SAN every derived server certificate carries.
+	// Clients pin it as ServerName so verification succeeds regardless of the
+	// dialled host or IP address.
+	tlsServerName = "soft-kvm"
 
-// KeyFingerprint derives the short identifier the mDNS TXT record broadcasts
-// as kh= (SPEC §5.1) so a client holding a different token can recognise the
-// mismatch before dialling. It is a filter, not authentication: a match proves
-// nothing (a rogue can copy a broadcast value), a mismatch proves "not ours".
-// The HKDF domain differs from the TLS identity's, so the broadcast value
-// reveals nothing about the certificate seed; truncation to 8 bytes plus the
-// token's high entropy (SPEC §9) make it safe to broadcast.
+	// Distinct HKDF info strings isolate the broadcast mDNS fingerprint from
+	// the Ed25519 key seed.
+	hkdfInfoFingerprint = "soft-kvm key fingerprint v1"
+	hkdfInfoTLS         = "soft-kvm tls v1"
+)
+
+var (
+	// Fixed validity bounds keep the derived X.509 DER byte-identical across
+	// every instance sharing the secret.
+	certNotBefore = time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	certNotAfter  = time.Date(2126, 1, 1, 0, 0, 0, 0, time.UTC)
+)
+
+// KeyFingerprint derives the 16-character lowercase hex identifier broadcast in
+// the mDNS TXT record as kh= so a client holding a different token can
+// recognise the mismatch before dialling. It is an early filter, not
+// authentication: a match proves nothing (a rogue host can copy a broadcast
+// value), while a mismatch proves "not ours". Domain separation from the TLS
+// seed, 8-byte truncation, and a high-entropy token make it safe to broadcast
+// on the LAN.
 func KeyFingerprint(secret string) string {
 	// 8 bytes is far inside HKDF-SHA256's length limit, so this cannot fail.
-	fp, err := hkdf.Key(sha256.New, []byte(secret), nil, "soft-kvm key fingerprint v1", 8)
+	fp, err := hkdf.Key(sha256.New, []byte(secret), nil, hkdfInfoFingerprint, 8)
 	if err != nil {
 		panic(err)
 	}
 	return hex.EncodeToString(fp)
 }
 
-// tlsIdentity derives the Ed25519 key, the self-signed CA certificate and the
-// client certificate signed by that CA. Both templates are fixed and Ed25519
-// signing is deterministic, so all instances sharing the secret generate
-// byte-identical certificates: knowing the secret is what lets a server
-// present the CA, what lets a client trust it, and what lets a client present
-// a valid client certificate. No fingerprint comparison, no PKI, no
-// configuration beyond SOFTKVM_TOKEN (SPEC §9).
+// tlsIdentity derives an Ed25519 key pair via HKDF-SHA256, a self-signed CA
+// certificate (serial 1, presented by the server), and a client certificate
+// signed by that CA (serial 2). Both templates are fixed and Ed25519 signing is
+// deterministic, so all instances sharing the secret generate byte-identical
+// certificates: knowing the secret is what lets a server present the CA, lets a
+// client trust only that CA, and lets a client present a valid client
+// certificate — with no PKI or configuration beyond SOFTKVM_TOKEN.
 func tlsIdentity(secret string) (ca tls.Certificate, client tls.Certificate, err error) {
-	seed, err := hkdf.Key(sha256.New, []byte(secret), nil, "soft-kvm tls v1", ed25519.SeedSize)
+	seed, err := hkdf.Key(sha256.New, []byte(secret), nil, hkdfInfoTLS, ed25519.SeedSize)
 	if err != nil {
 		return tls.Certificate{}, tls.Certificate{}, err
 	}
@@ -58,50 +76,54 @@ func tlsIdentity(secret string) (ca tls.Certificate, client tls.Certificate, err
 		SerialNumber: big.NewInt(1),
 		Subject:      pkix.Name{CommonName: tlsServerName},
 		DNSNames:     []string{tlsServerName},
-		NotBefore:    time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC),
-		NotAfter:     time.Date(2126, 1, 1, 0, 0, 0, 0, time.UTC),
+		NotBefore:    certNotBefore,
+		NotAfter:     certNotAfter,
 		IsCA:         true,
-		// BasicConstraintsValid so the CA bit is encoded; the certificate is
-		// its own root on the client side.
+		// BasicConstraintsValid encodes the CA bit; clients load this
+		// certificate as their sole root CA.
 		BasicConstraintsValid: true,
 		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageDigitalSignature,
-		// The CA is presented as the server certificate and must also be able to
-		// sign client certificates, so both EKUs are required.
+		// The CA is presented as the server certificate and must also sign
+		// client certificates, so both EKUs are required.
 		ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth, x509.ExtKeyUsageClientAuth},
 	}
-	// Ed25519 ignores the random source, so the DER is deterministic.
-	caDER, err := x509.CreateCertificate(rand.Reader, caTmpl, caTmpl, priv.Public(), priv)
+	ca, err = signCert(caTmpl, caTmpl, priv)
 	if err != nil {
 		return tls.Certificate{}, tls.Certificate{}, err
 	}
-	caLeaf, err := x509.ParseCertificate(caDER)
-	if err != nil {
-		return tls.Certificate{}, tls.Certificate{}, err
-	}
-	ca = tls.Certificate{Certificate: [][]byte{caDER}, PrivateKey: priv, Leaf: caLeaf}
 
 	clientTmpl := &x509.Certificate{
 		SerialNumber: big.NewInt(2),
 		Subject:      pkix.Name{CommonName: "soft-kvm-client"},
-		NotBefore:    time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC),
-		NotAfter:     time.Date(2126, 1, 1, 0, 0, 0, 0, time.UTC),
+		NotBefore:    certNotBefore,
+		NotAfter:     certNotAfter,
 		IsCA:         false,
-		// BasicConstraintsValid with IsCA false lets the verifier reject this
-		// as an intermediate CA.
+		// BasicConstraintsValid with IsCA false lets verifiers reject this
+		// leaf if presented as an intermediate CA.
 		BasicConstraintsValid: true,
 		KeyUsage:              x509.KeyUsageDigitalSignature,
 		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
 	}
-	clientDER, err := x509.CreateCertificate(rand.Reader, clientTmpl, caLeaf, priv.Public(), priv)
+	client, err = signCert(clientTmpl, ca.Leaf, priv)
 	if err != nil {
 		return tls.Certificate{}, tls.Certificate{}, err
 	}
-	clientLeaf, err := x509.ParseCertificate(clientDER)
-	if err != nil {
-		return tls.Certificate{}, tls.Certificate{}, err
-	}
-	client = tls.Certificate{Certificate: [][]byte{clientDER}, PrivateKey: priv, Leaf: clientLeaf}
 	return ca, client, nil
+}
+
+// signCert signs tmpl with parent and priv, returning a tls.Certificate with
+// Leaf populated. Ed25519 ignores rand.Reader, so the resulting DER bytes are
+// deterministic.
+func signCert(tmpl, parent *x509.Certificate, priv ed25519.PrivateKey) (tls.Certificate, error) {
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, parent, priv.Public(), priv)
+	if err != nil {
+		return tls.Certificate{}, err
+	}
+	leaf, err := x509.ParseCertificate(der)
+	if err != nil {
+		return tls.Certificate{}, err
+	}
+	return tls.Certificate{Certificate: [][]byte{der}, PrivateKey: priv, Leaf: leaf}, nil
 }
 
 // ServerTLSConfig serves the secret-derived identity and requires a

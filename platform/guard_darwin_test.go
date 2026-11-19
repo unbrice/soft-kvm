@@ -2,8 +2,8 @@
 //
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-// guard_darwin_test.go: the macOS guard's display-presence check (SPEC §6.2),
-// against a fake display list.
+// guard_darwin_test.go: unit tests for the macOS guard's display-presence
+// check against a fake display list.
 
 package platform
 
