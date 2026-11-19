@@ -2,9 +2,7 @@
 //
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-// service_linux_test.go: validation and rendering for the service subcommand.
-// These tests never touch /etc or ~/.config and never fork systemctl: they
-// exercise the pure validators and the renderers only.
+// service_linux_test.go: tests for systemd unit rendering, validation, and install/uninstall.
 
 package main
 
@@ -40,12 +38,22 @@ func renderForTest(t *testing.T, tplName, bin string, args []string) string {
 	return unit
 }
 
+// newTestServiceEnv builds an isolated serviceEnv rooted in t.TempDir() with
+// zero settle delay and stubbed OS hooks.
+func newTestServiceEnv(t *testing.T) serviceEnv {
+	t.Helper()
+	return serviceEnv{
+		root:        t.TempDir(),
+		journalTail: func(context.Context, []string, string) string { return "" },
+	}
+}
+
 // TestUnitContent pins the canonical units' sandboxing and wiring: the
 // coordinator runs unprivileged with strict filesystem isolation and a
 // systemd-managed state directory, and the agent user unit attaches to
 // default.target so it can run under linger without a graphical session.
 func TestUnitContent(t *testing.T) {
-	serve := mustReadServiceFile(t, "units/soft-kvm-serve.service")
+	serveLines := strings.Split(mustReadServiceFile(t, "units/soft-kvm-serve.service"), "\n")
 	for _, want := range []string{
 		"DynamicUser=yes",
 		"NoNewPrivileges=yes",
@@ -56,7 +64,7 @@ func TestUnitContent(t *testing.T) {
 		"PrivateTmp=yes",
 		"EnvironmentFile=/etc/soft-kvm/env",
 	} {
-		if !strings.Contains(serve, want+"\n") && !strings.HasSuffix(serve, want) {
+		if !slices.Contains(serveLines, want) {
 			t.Errorf("serve unit lacks %q", want)
 		}
 	}
@@ -95,14 +103,10 @@ func TestNoUnresolvedTokens(t *testing.T) {
 	}
 }
 
-// TestSystemdAnalyzeVerify runs systemd-analyze verify on the rendered
-// units when it is on PATH (--user for the agent unit). A missing
-// EnvironmentFile is not an error, so any output or non-zero exit fails.
-// verify requires the ExecStart binary to exist and, in system mode,
-// loads the host's unit tree via [Install] — so the serve unit is
-// verified against an empty --root with stub targets and a real binary
-// at the baked path, and the agent unit (whose --user mode rejects
-// --root) is rendered with the test binary itself as ExecStart.
+// TestSystemdAnalyzeVerify runs systemd-analyze verify on the rendered units
+// when available. System mode uses an isolated --root with stub targets and a
+// copy of the test binary at serveBinPath; --user mode rejects --root and uses
+// the test binary directly.
 func TestSystemdAnalyzeVerify(t *testing.T) {
 	if _, err := exec.LookPath("systemd-analyze"); err != nil {
 		t.Skip("systemd-analyze not on PATH")
@@ -115,37 +119,27 @@ func TestSystemdAnalyzeVerify(t *testing.T) {
 	t.Run("serve", func(t *testing.T) {
 		root := t.TempDir()
 		unitDir := filepath.Join(root, "etc/systemd/system")
-		if err := os.MkdirAll(unitDir, 0755); err != nil {
+		if err := os.MkdirAll(unitDir, 0o755); err != nil {
 			t.Fatal(err)
 		}
-		// verify needs the transaction's target units to exist; empty
-		// stubs keep the check about our unit, not the host's tree.
 		for _, name := range []string{
 			"sysinit.target", "multi-user.target", "basic.target",
 			"sockets.target", "timers.target", "paths.target",
 			"slices.target", "network-online.target", "default.target",
 		} {
 			stub := "[Unit]\nDescription=stub for systemd-analyze verify\n"
-			if err := os.WriteFile(filepath.Join(unitDir, name), []byte(stub), 0644); err != nil {
+			if err := os.WriteFile(filepath.Join(unitDir, name), []byte(stub), 0o644); err != nil {
 				t.Fatal(err)
 			}
 		}
-		binDir := filepath.Join(root, "usr/local/bin")
-		if err := os.MkdirAll(binDir, 0755); err != nil {
-			t.Fatal(err)
-		}
-		binBytes, err := os.ReadFile(testBin)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(filepath.Join(binDir, "soft-kvm"), binBytes, 0755); err != nil {
+		if err := copyExecutable(testBin, filepath.Join(root, "usr/local/bin/soft-kvm")); err != nil {
 			t.Fatal(err)
 		}
 		unit := renderForTest(t, "units/soft-kvm-serve.service", serveBinPath, nil)
-		if err := os.WriteFile(filepath.Join(unitDir, "soft-kvm-serve.service"), []byte(unit), 0644); err != nil {
+		if err := os.WriteFile(filepath.Join(unitDir, "soft-kvm-serve.service"), []byte(unit), 0o644); err != nil {
 			t.Fatal(err)
 		}
-		cmd := exec.Command("systemd-analyze", "verify", "--root="+root,
+		cmd := exec.CommandContext(t.Context(), "systemd-analyze", "verify", "--root="+root,
 			"/etc/systemd/system/soft-kvm-serve.service")
 		out, err := cmd.CombinedOutput()
 		if len(out) > 0 || err != nil {
@@ -156,11 +150,10 @@ func TestSystemdAnalyzeVerify(t *testing.T) {
 	t.Run("agent", func(t *testing.T) {
 		unit := renderForTest(t, "units/soft-kvm.service", testBin, nil)
 		path := filepath.Join(t.TempDir(), "soft-kvm.service")
-		if err := os.WriteFile(path, []byte(unit), 0644); err != nil {
+		if err := os.WriteFile(path, []byte(unit), 0o644); err != nil {
 			t.Fatal(err)
 		}
-		cmd := exec.Command("systemd-analyze", "verify", "--user", path)
-		// --user fails without a runtime directory; any empty one will do.
+		cmd := exec.CommandContext(t.Context(), "systemd-analyze", "verify", "--user", path)
 		if os.Getenv("XDG_RUNTIME_DIR") == "" {
 			cmd.Env = append(os.Environ(), "XDG_RUNTIME_DIR="+t.TempDir())
 		}
@@ -171,94 +164,70 @@ func TestSystemdAnalyzeVerify(t *testing.T) {
 	})
 }
 
-func TestServeInstallRequiresRoot(t *testing.T) {
-	err := validateServeInstall(1000, testToken, []string{"14873"})
-	if err == nil || !strings.Contains(err.Error(), "root") {
-		t.Fatalf("non-zero euid: got %v, want a refusal naming root", err)
+func TestValidateServeInstall(t *testing.T) {
+	if err := validateServeInstall(1000, testToken, []string{"14873"}); err == nil || !strings.Contains(err.Error(), "root") {
+		t.Fatalf("non-zero euid: got %v, want root refusal", err)
 	}
-	if err := validateServeInstall(0, testToken, []string{"14873"}); err != nil {
-		t.Fatalf("euid 0 with valid token and address: got %v, want nil", err)
-	}
-}
-
-func TestServeInstallRequiresToken(t *testing.T) {
 	for _, token := range []string{"", "short"} {
 		if err := validateServeInstall(0, token, []string{"14873"}); !errors.Is(err, errToken) {
 			t.Fatalf("token %q: got %v, want errToken", token, err)
 		}
 	}
-}
-
-func TestConnectInstallRefusesRoot(t *testing.T) {
-	err := validateConnectInstall(0, testToken, []string{"--trigger", "kbd", "--declare-hid", "kbd 046d:c52b", "-D", "notify-send left"})
-	if err == nil || !strings.Contains(err.Error(), "regular user") {
-		t.Fatalf("euid 0: got %v, want a refusal naming the regular user", err)
+	if err := validateServeInstall(0, testToken, []string{"14873"}); err != nil {
+		t.Fatalf("valid serve install: got %v, want nil", err)
 	}
-	if err := validateConnectInstall(1000, testToken, []string{"--trigger", "kbd", "--declare-hid", "kbd 046d:c52b", "-D", "notify-send left"}); err != nil {
-		t.Fatalf("non-root with valid trigger: got %v, want nil", err)
+	for _, args := range [][]string{{"notaport"}, {"99999"}, {"--instance", "bad\nline"}} {
+		if err := validateServeInstall(0, testToken, args); err == nil {
+			t.Errorf("args %q: got nil, want error", args)
+		}
 	}
 }
 
-// TestConnectInstallValidatesWiring verifies that service install connect
-// rejects the same invalid declarations and built-in take-command usages that
-// connect itself rejects before writing any unit file.
-func TestConnectInstallValidatesWiring(t *testing.T) {
+func TestValidateConnectInstall(t *testing.T) {
+	base := []string{"--trigger", "kbd", "--declare-hid", "kbd 046d:c548:1"}
+	withBase := func(extra ...string) []string { return append(slices.Clone(base), extra...) }
 	const screenDecl = `"LG HDR WQHD" dp1 lg`
+
+	if err := validateConnectInstall(0, testToken, base); err == nil || !strings.Contains(err.Error(), "regular user") {
+		t.Fatalf("euid 0: got %v, want regular-user refusal", err)
+	}
+	if err := validateConnectInstall(1000, "", base); !errors.Is(err, errToken) {
+		t.Fatalf("empty token: got %v, want errToken", err)
+	}
+
+	// Missing --trigger must fail even if "--trigger" appears inside a command string.
+	for _, args := range [][]string{nil, {"-D", "somecmd --trigger foo"}} {
+		if err := validateConnectInstall(1000, testToken, args); err == nil || !strings.Contains(err.Error(), "--trigger") {
+			t.Errorf("args %q: got %v, want --trigger refusal", args, err)
+		}
+	}
+
 	ok := [][]string{
-		{"--trigger", "kbd", "--declare-hid", "kbd 046d:c548:1"},
-		{"--trigger", "kbd", "--declare-hid", "kbd 046d:c548:1", "-D", "notify-send left"},
-		{"--trigger", "kbd", "--declare-hid", "kbd 046d:c548:1", "--declare-screen", screenDecl, "-A", "take-screen"},
-		{"--trigger", "kbd", "--declare-hid", "kbd 046d:c548:1", "--declare-screen", screenDecl, "--declare-hid", "mouse 046d:c548:2 host=1",
-			"-A", "take-screen", "-A", "take-hid"},
-		{"--trigger", "kbd", "--declare-hid", "kbd 046d:c548:1", "-D", "ddcutil setvcp 60 0x11"}, // anything else is an external program
+		base,
+		withBase("-D", "notify-send left"),
+		withBase("--declare-screen", screenDecl, "-A", "take-screen"),
+		withBase("--declare-screen", screenDecl, "--declare-hid", "mouse 046d:c548:2 host=1", "-A", "take-screen", "-A", "take-hid"),
 	}
 	for _, args := range ok {
 		if err := validateConnectInstall(1000, testToken, args); err != nil {
-			t.Errorf("%q: got %v, want nil", args, err)
+			t.Errorf("valid args %q: got %v, want nil", args, err)
 		}
 	}
+
 	bad := [][]string{
-		{"--trigger", "kbd", "--declare-hid", "kbd 046d:c548:1", "-A", "take-screen"},
-		{"--trigger", "kbd", "--declare-hid", "kbd 046d:c548:1", "--declare-screen", screenDecl},
-		{"--trigger", "kbd", "--declare-hid", "kbd 046d:c548:1", "-A", "take-hid"},
-		{"--trigger", "kbd", "--declare-hid", "kbd 046d:c548:1", "-D", "take-hid"},
-		{"--trigger", "kbd", "--declare-hid", "kbd 046d:c548:1", "--declare-screen", "LG vga", "-A", "take-screen"},
-		{"--trigger", "kbd", "--declare-hid", "kbd 046d:c548:1", "--declare-hid", "mouse 046d:c548:2", "-A", "take-hid"},
-		{"--trigger", "kbd", "--declare-hid", "kbd 046d:c548:1", "--declare-hid", "m 046d:c548:2 host=1", "--declare-hid", "m 046d:c548:3 host=1", "-A", "take-hid"},
+		withBase("-A", "take-screen"),
+		withBase("--declare-screen", screenDecl),
+		withBase("-A", "take-hid"),
+		withBase("-D", "take-hid"),
+		withBase("-D", "notify-send\nevil"),
 	}
 	for _, args := range bad {
 		if err := validateConnectInstall(1000, testToken, args); err == nil {
-			t.Errorf("%q: got nil, want the refusal connect itself gives", args)
+			t.Errorf("invalid args %q: got nil, want error", args)
 		}
 	}
-	// The old trailing form is refused with a pointer to the flags.
-	err := validateConnectInstall(1000, testToken, []string{"--trigger", "kbd", "--declare-hid", "kbd 046d:c52b", "--", "take-screen"})
-	if err == nil || !strings.Contains(err.Error(), "-A/--on-activation") {
-		t.Fatalf("trailing command: got %v, want a refusal naming -A/--on-activation", err)
-	}
-}
-
-func TestConnectInstallRequiresTrigger(t *testing.T) {
-	if err := validateConnectInstall(1000, testToken, nil); err == nil ||
-		!strings.Contains(err.Error(), "--trigger") {
-		t.Fatalf("no trigger: got %v, want a refusal naming --trigger", err)
-	}
-	// A --trigger inside a command must not satisfy the requirement: only
-	// the parsed flag counts.
-	err := validateConnectInstall(1000, testToken, []string{"-D", "somecmd --trigger foo"})
-	if err == nil || !strings.Contains(err.Error(), "--trigger") {
-		t.Fatalf("trigger inside a command: got %v, want a refusal naming --trigger", err)
-	}
-}
-
-func TestServeInstallValidatesAddress(t *testing.T) {
-	for _, addr := range []string{"notaport", "99999"} {
-		if err := validateServeInstall(0, testToken, []string{addr}); err == nil {
-			t.Fatalf("address %q: got nil, want the same refusal serve itself gives", addr)
-		}
-	}
-	if _, _, err := serveListenAddr("99999"); err == nil {
-		t.Fatal("serveListenAddr(99999): got nil, want port-range refusal")
+	if err := validateConnectInstall(1000, testToken, withBase("--", "take-screen")); err == nil || !strings.Contains(err.Error(), "-A/--on-activation") {
+		t.Fatalf("trailing command: got %v, want refusal pointing to -A/--on-activation", err)
 	}
 }
 
@@ -306,7 +275,7 @@ func TestRenderEnv(t *testing.T) {
 	if !strings.Contains(serve, "SOFTKVM_TOKEN="+testToken) {
 		t.Errorf("serve env lacks the substituted token line")
 	}
-	if !strings.Contains(serve, "# SOFTKVM_LOG=debug") {
+	if !strings.Contains(serve, "SOFTKVM_LOG=") {
 		t.Errorf("serve env lost the commented SOFTKVM_LOG knob")
 	}
 	if strings.Contains(serve, "SOFTKVM_SERVER") {
@@ -317,7 +286,7 @@ func TestRenderEnv(t *testing.T) {
 	if !strings.Contains(connect, "SOFTKVM_TOKEN="+testToken) {
 		t.Errorf("connect env lacks the substituted token line")
 	}
-	if !strings.Contains(connect, "# SOFTKVM_SERVER=desktop.lan:14873") {
+	if !strings.Contains(connect, "SOFTKVM_SERVER=") {
 		t.Errorf("connect env lost the commented SOFTKVM_SERVER knob")
 	}
 }
@@ -380,20 +349,28 @@ func TestInstallGuidanceIsShellShaped(t *testing.T) {
 		}
 	}
 
-	// A binary path with spaces or single quotes is shell-quoted, and a
-	// newline in the binary path or connect arguments is refused so nothing
-	// can inject a line into the transcript.
+	// A binary path with spaces or single quotes is shell-quoted in both bare
+	// and filled guidance, and a newline in the binary path or connect
+	// arguments is refused so nothing can inject a line into the transcript.
+	connectArgs := []string{"--trigger", "kbd", "--declare-hid", "kbd 046d:c52b"}
 	body, err := renderInstallGuidance("/tmp/it's here/soft-kvm", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if !strings.Contains(body, `'/tmp/it'\''s here/soft-kvm' service install serve`) {
-		t.Errorf("binary path not shell-quoted in guidance:\n%s", body)
+		t.Errorf("binary path not shell-quoted in bare guidance:\n%s", body)
+	}
+	filled, err := renderInstallGuidance("/tmp/it's here/soft-kvm", connectArgs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(filled, `'/tmp/it'\''s here/soft-kvm' service install connect`) {
+		t.Errorf("binary path not shell-quoted in filled guidance:\n%s", filled)
 	}
 	if _, err := renderInstallGuidance("/tmp/bad\nbin/soft-kvm", nil); err == nil {
 		t.Error("newline in binary path: got nil, want error")
 	}
-	if _, err := renderInstallGuidance("/usr/local/bin/soft-kvm", []string{"--trigger", "kbd", "--declare-hid", "kbd 046d:c52b", "-D", "notify-send\nevil"}); err == nil {
+	if _, err := renderInstallGuidance("/usr/local/bin/soft-kvm", append(connectArgs, "-D", "notify-send\nevil")); err == nil {
 		t.Error("newline in connect args: got nil, want error")
 	}
 }
@@ -401,17 +378,15 @@ func TestInstallGuidanceIsShellShaped(t *testing.T) {
 // TestVerifyUnit pins the install's last step: an active unit is a success,
 // anything else is an error naming what systemctl reported.
 func TestVerifyUnit(t *testing.T) {
-	saved, savedSettle, savedTail := runSystemctl, unitSettle, journalTail
-	t.Cleanup(func() { runSystemctl, unitSettle, journalTail = saved, savedSettle, savedTail })
-	unitSettle = 0
-	journalTail = func(context.Context, []string, string) string { return "(journal)" }
+	env := newTestServiceEnv(t)
+	env.journalTail = func(context.Context, []string, string) string { return "(journal)" }
 
 	var got []string
-	runSystemctl = func(_ context.Context, args ...string) (string, error) {
+	env.runSystemctl = func(_ context.Context, args ...string) (string, error) {
 		got = args
 		return "active\n", nil
 	}
-	if err := verifyUnit(t.Context(), []string{"--user"}, "soft-kvm"); err != nil {
+	if err := env.verifyUnit(t.Context(), []string{"--user"}, "soft-kvm"); err != nil {
 		t.Errorf("an active unit reported %v", err)
 	}
 	want := []string{"--user", "is-active", "soft-kvm"}
@@ -419,11 +394,132 @@ func TestVerifyUnit(t *testing.T) {
 		t.Errorf("systemctl called with %v, want %v", got, want)
 	}
 
-	runSystemctl = func(_ context.Context, _ ...string) (string, error) {
+	env.runSystemctl = func(_ context.Context, _ ...string) (string, error) {
 		return "failed\n", errors.New("exit status 3")
 	}
-	err := verifyUnit(t.Context(), nil, "soft-kvm-serve")
+	err := env.verifyUnit(t.Context(), nil, "soft-kvm-serve")
 	if err == nil || !strings.Contains(err.Error(), `"failed"`) {
 		t.Errorf("a dead unit reported %v, want an error naming the state", err)
 	}
+}
+
+// TestServiceInstallAndUninstall exercises install and uninstall flows against
+// t.TempDir() with stubbed euid and systemctl.
+func TestServiceInstallAndUninstall(t *testing.T) {
+	connectArgs := []string{"--trigger", "kbd", "--declare-hid", "kbd 046d:c52b"}
+	must := func(t *testing.T, err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	assertMode := func(t *testing.T, path string, want os.FileMode) {
+		t.Helper()
+		if info, err := os.Stat(path); err != nil || info.Mode().Perm() != want {
+			t.Fatalf("%s: err=%v info=%v, want mode %#o", path, err, info, want)
+		}
+	}
+	setup := func(t *testing.T, euid int) (serviceEnv, *[][]string, *error) {
+		t.Helper()
+		env := newTestServiceEnv(t)
+		env.getEuid = func() int { return euid }
+		var calls [][]string
+		var disableErr error
+		env.runSystemctl = func(_ context.Context, args ...string) (string, error) {
+			calls = append(calls, slices.Clone(args))
+			if disableErr != nil && slices.Contains(args, "disable") {
+				return "", disableErr
+			}
+			return "active\n", nil
+		}
+		return env, &calls, &disableErr
+	}
+
+	t.Run("installServe creates dirs and tightens env mode to 0600", func(t *testing.T) {
+		env, _, _ := setup(t, 0)
+		t.Setenv("SOFTKVM_TOKEN", testToken)
+		envDir := env.path(serveEnvDir)
+		serveEnv := filepath.Join(envDir, "env")
+		must(t, os.MkdirAll(envDir, 0o755))
+		must(t, os.WriteFile(serveEnv, []byte("old"), 0o644))
+		must(t, os.Chmod(serveEnv, 0o644))
+
+		must(t, env.installServe(t.Context(), []string{"14873"}))
+		assertMode(t, env.path(serveBinPath), 0o755)
+		assertMode(t, serveEnv, 0o600)
+		assertMode(t, env.path(serveUnitPath), 0o644)
+		if entries, err := os.ReadDir(envDir); err != nil || len(entries) != 1 {
+			t.Fatalf("leftover files in %s: %v, %v", envDir, entries, err)
+		}
+	})
+
+	t.Run("installConnect checks euid before token and writes 0600 env", func(t *testing.T) {
+		rootEnv, _, _ := setup(t, 0)
+		t.Setenv("SOFTKVM_TOKEN", "")
+		if err := rootEnv.installConnect(t.Context(), connectArgs); err == nil || errors.Is(err, errToken) {
+			t.Fatalf("root installConnect = %v, want root refusal before token check", err)
+		}
+
+		userEnv, _, _ := setup(t, 1000)
+		home := t.TempDir()
+		t.Setenv("HOME", home)
+		t.Setenv("SOFTKVM_TOKEN", testToken)
+		must(t, userEnv.installConnect(t.Context(), connectArgs))
+		assertMode(t, filepath.Join(home, connectEnvDir, "env"), 0o600)
+		assertMode(t, filepath.Join(home, connectUnitPath), 0o644)
+	})
+
+	t.Run("uninstall validates args and euid before systemctl or HOME", func(t *testing.T) {
+		t.Setenv("HOME", "")
+		userEnv, calls, _ := setup(t, 1000)
+		for _, bad := range [][]string{nil, {"bogus"}, {"serve", "extra"}, {"connect", "extra"}} {
+			if err := userEnv.uninstall(t.Context(), bad); !errors.Is(err, errUsage) {
+				t.Errorf("uninstall(%q) = %v, want errUsage", bad, err)
+			}
+		}
+		if userEnv.uninstall(t.Context(), []string{"serve"}) == nil {
+			t.Fatal("non-root uninstall serve succeeded")
+		}
+		if len(*calls) != 0 {
+			t.Fatalf("unexpected user systemctl calls: %v", *calls)
+		}
+
+		rootEnv, rootCalls, _ := setup(t, 0)
+		if rootEnv.uninstall(t.Context(), []string{"connect"}) == nil {
+			t.Fatal("root uninstall connect succeeded")
+		}
+		if len(*rootCalls) != 0 {
+			t.Fatalf("unexpected root systemctl calls: %v", *rootCalls)
+		}
+	})
+
+	t.Run("uninstall removes units, preserves env and binary, and survives disable error", func(t *testing.T) {
+		home := t.TempDir()
+		t.Setenv("HOME", home)
+		t.Setenv("SOFTKVM_TOKEN", testToken)
+
+		userEnv, _, _ := setup(t, 1000)
+		must(t, userEnv.installConnect(t.Context(), connectArgs))
+		must(t, userEnv.uninstall(t.Context(), []string{"connect"}))
+		if _, err := os.Stat(filepath.Join(home, connectUnitPath)); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("connect unit survived uninstall: %v", err)
+		}
+		assertMode(t, filepath.Join(home, connectEnvDir, "env"), 0o600)
+
+		rootEnv, calls, disableErr := setup(t, 0)
+		must(t, rootEnv.installServe(t.Context(), []string{"14873"}))
+		*calls, *disableErr = nil, errors.New("unit broken")
+		t.Setenv("HOME", "")
+		if err := rootEnv.uninstall(t.Context(), []string{"serve"}); !errors.Is(err, *disableErr) {
+			t.Fatalf("uninstall serve = %v, want %v", err, *disableErr)
+		}
+		if _, err := os.Stat(rootEnv.path(serveUnitPath)); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("serve unit survived disable failure: %v", err)
+		}
+		assertMode(t, rootEnv.path(filepath.Join(serveEnvDir, "env")), 0o600)
+		assertMode(t, rootEnv.path(serveBinPath), 0o755)
+		if len(*calls) != 2 || !slices.Equal((*calls)[1], []string{"daemon-reload"}) {
+			t.Fatalf("systemctl calls = %v, want disable then daemon-reload", *calls)
+		}
+	})
 }

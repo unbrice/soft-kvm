@@ -12,6 +12,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"iter"
 	"log/slog"
 	"net"
 	"os"
@@ -35,6 +36,7 @@ import (
 	"github.com/unbrice/soft-kvm/platform"
 	"github.com/unbrice/soft-kvm/screen"
 	"github.com/unbrice/soft-kvm/server"
+	"github.com/unbrice/soft-kvm/state"
 )
 
 // errUsage marks flag-parse failures: the FlagSet has already printed the
@@ -63,7 +65,7 @@ func parseArgs(fs *flag.FlagSet, args []string) error {
 }
 
 // newLogHandler picks the log format for w: the human-readable console format
-// when stderr is a terminal, and logfmt otherwise so pipes, journald, and
+// when w is a terminal, and logfmt otherwise so pipes, journald, and
 // LaunchAgent log files keep machine-readable output.
 func newLogHandler(w *os.File, level slog.Leveler) slog.Handler {
 	if platform.IsTerminal(w) {
@@ -162,11 +164,12 @@ func usageTo(w io.Writer) {
 Flags precede positional arguments. SOFTKVM_TOKEN (env) is required for
 serve, activate and connect; detect needs no token. SOFTKVM_SERVER (HOST:PORT)
 overrides mDNS server discovery; SOFTKVM_LOG=debug turns on debug logs.
-connect's -A (--on-activation) and -D (--on-deactivation) commands run when
-this host becomes, or stops being, the owner; each is one quoted string,
-split into an argv with no shell expansion. "take-screen" and "take-hid" are
-commands of the -A list, run at their place in the order; connect runs them
-itself instead of exec'ing them. They post this host's --declare-screen and
+connect's -A (--on-activation) and -D (--on-deactivation) commands run in
+parallel when this host becomes, or stops being, the owner; each is one quoted
+string, split into an argv with no shell expansion. "take-screen" and
+"take-hid" are built-in -A commands that connect runs in-process instead of
+exec'ing them, coalescing both into one take request so screen and peripheral
+assignments land together. They post this host's --declare-screen and
 --declare-hid declarations so the other hosts move the monitor and the
 peripherals here. -D refuses them: only the owner takes. detect prints the
 connect line that fits this host.
@@ -184,8 +187,8 @@ const (
 // broadcast can test candidate secrets offline: refuse tokens shorter than
 // tokenMinLen, warn below tokenGoodLen, and reject whitespace, control
 // characters, quotes, backslashes, or non-ASCII bytes so the value is safe
-// in systemd EnvironmentFile templates. Kept pure — no environment reads —
-// so the service-install validators and their tests can call it directly.
+// in systemd EnvironmentFile templates. Pure (no env reads) so the
+// service-install validators can share it.
 func checkToken(token string) (string, error) {
 	if token == "" {
 		return "", errToken
@@ -193,9 +196,6 @@ func checkToken(token string) (string, error) {
 	if len(token) < tokenMinLen {
 		return "", fmt.Errorf("%w: %d chars is too short, need %d+ (generate one, e.g. `openssl rand -hex 32`)", errToken, len(token), tokenMinLen)
 	}
-	// Printable non-whitespace ASCII is '!' (0x21) through '~' (0x7E): <= ' '
-	// covers ASCII control characters and whitespace, and > '~' covers DEL and
-	// all non-ASCII bytes.
 	for i := range len(token) {
 		c := token[i]
 		if c <= ' ' || c > '~' || c == '"' || c == '\'' || c == '\\' {
@@ -231,13 +231,13 @@ func rejectExtraArgs(name string, args []string, want int) error {
 
 // serveFlags holds the values bound by newServeFlagSet.
 type serveFlags struct {
-	statePath   *string
-	instance    *string
-	noAdvertise *bool
+	statePath   string
+	instance    string
+	noAdvertise bool
 }
 
-// newServeFlagSet builds serve's FlagSet and its bound values. serveCmd and
-// the service-install validator share it, so install never accepts a syntax
+// newServeFlagSet builds serve's FlagSet and its bound values. Shared by
+// serveCmd and the service-install validator so install never accepts syntax
 // the runtime would reject.
 func newServeFlagSet() (*flag.FlagSet, *serveFlags, error) {
 	defaultStatePath, err := platform.DefaultServeStatePath()
@@ -245,11 +245,10 @@ func newServeFlagSet() (*flag.FlagSet, *serveFlags, error) {
 		return nil, nil, err
 	}
 	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
-	v := &serveFlags{
-		statePath:   fs.String("state", defaultStatePath, "persisted owner/epoch/since path"),
-		instance:    fs.String("instance", "", "mDNS instance name (default: hostname)"),
-		noAdvertise: fs.Bool("no-advertise", false, "skip mDNS advertisement"),
-	}
+	v := &serveFlags{}
+	fs.StringVar(&v.statePath, "state", defaultStatePath, "persisted owner/epoch/since path")
+	fs.StringVar(&v.instance, "instance", "", "mDNS instance name (default: hostname)")
+	fs.BoolVar(&v.noAdvertise, "no-advertise", false, "skip mDNS advertisement")
 	fs.Usage = func() {
 		_, _ = fmt.Fprintf(fs.Output(), "usage: %s serve [IP:]PORT [--state PATH] [--instance NAME] [--no-advertise]\n", platform.ProgName)
 		printFlags(fs, fs.Output())
@@ -304,17 +303,17 @@ func serveCmd(ctx context.Context) error {
 		return err
 	}
 
-	if *flags.instance == "" {
+	if flags.instance == "" {
 		hn, err := os.Hostname()
 		if err != nil {
 			return fmt.Errorf("hostname: %w", err)
 		}
-		*flags.instance = hn
+		flags.instance = hn
 	}
 
-	srv := server.NewServer(*flags.statePath, token)
-	if !*flags.noAdvertise {
-		stopAdv, err := discover.Advertise(*flags.instance, port, identity.KeyFingerprint(token))
+	srv := server.NewServer(flags.statePath, token)
+	if !flags.noAdvertise {
+		stopAdv, err := discover.Advertise(flags.instance, port, identity.KeyFingerprint(token))
 		if err != nil {
 			// Advertisement is best-effort: e.g. Avahi may own UDP 5353 despite
 			// SO_REUSEPORT (in which case register statically and pass --no-advertise).
@@ -323,8 +322,54 @@ func serveCmd(ctx context.Context) error {
 			defer stopAdv()
 		}
 	}
-	slog.Info("serving", "addr", addr, "instance", *flags.instance, "state", *flags.statePath)
+	slog.Info("serving", "addr", addr, "instance", flags.instance, "state", flags.statePath)
 	return srv.Run(ctx, addr)
+}
+
+const (
+	activateTimeout        = 15 * time.Second // overall discovery + claim bound for one-shot activate
+	activateAttemptTimeout = 5 * time.Second  // per-candidate /claim RPC bound
+)
+
+// activate tries coordinator candidates within activateTimeout until one
+// accepts a manual activation claim. Non-retryable 4xx responses abort
+// immediately.
+func activate(
+	ctx context.Context,
+	candidates func(context.Context) iter.Seq[string],
+	claim func(ctx context.Context, base string) (bool, error),
+) (base string, changed bool, err error) {
+	rctx, cancel := context.WithTimeout(ctx, activateTimeout)
+	defer cancel()
+
+	var lastErr error
+	for candidate := range candidates(rctx) {
+		attemptCtx, cancel := context.WithTimeout(rctx, activateAttemptTimeout)
+		ch, err := claim(attemptCtx, candidate)
+		cancel()
+		if err != nil {
+			if client.IsClientError(err) || errors.Is(err, client.ErrNoLiveAgent) {
+				return "", false, err
+			}
+			slog.Debug("activate: candidate failed", "base", candidate, "error", err)
+			lastErr = err
+			if rctx.Err() != nil {
+				break
+			}
+			continue
+		}
+		return candidate, ch, nil
+	}
+	switch {
+	case ctx.Err() != nil:
+		return "", false, context.Cause(ctx)
+	case lastErr != nil:
+		return "", false, lastErr
+	case rctx.Err() != nil:
+		return "", false, fmt.Errorf("no coordinator found within %s (pass --server or set SOFTKVM_SERVER): %w", activateTimeout, context.Cause(rctx))
+	default:
+		return "", false, errors.New("no coordinator candidates available")
+	}
 }
 
 // activateCmd claims ownership for an identity by hand (with retake=true so
@@ -334,8 +379,8 @@ func activateCmd(ctx context.Context) error {
 	serverFlag := fs.String("server", "", "server address HOST:PORT")
 	force := fs.Bool("force", false, "claim even if the target has no live agent")
 	fs.Usage = func() {
-		fmt.Fprintf(os.Stderr, "usage: %s activate ID [--server HOST:PORT] [--force]\n", platform.ProgName)
-		fs.PrintDefaults()
+		_, _ = fmt.Fprintf(fs.Output(), "usage: %s activate ID [--server HOST:PORT] [--force]\n", platform.ProgName)
+		printFlags(fs, fs.Output())
 	}
 	if err := parseArgs(fs, os.Args[2:]); err != nil {
 		return err
@@ -344,14 +389,18 @@ func activateCmd(ctx context.Context) error {
 		fmt.Fprintln(os.Stderr, err)
 		return errUsage
 	}
-	token, err := requireToken()
-	if err != nil {
-		return err
-	}
 	id := fs.Arg(0)
 	if id == "" {
 		fs.Usage()
 		return errUsage
+	}
+	if !state.ValidID(id) {
+		fmt.Fprintf(os.Stderr, "activate: invalid id %q: must be 1-64 characters of [A-Za-z0-9._-] (not \".\" or \"..\")\n", id)
+		return errUsage
+	}
+	token, err := requireToken()
+	if err != nil {
+		return err
 	}
 
 	c, err := client.NewClient(token)
@@ -365,34 +414,21 @@ func activateCmd(ctx context.Context) error {
 	}
 	resolver := discover.NewResolver(filepath.Join(stateDir, "server"))
 
-	// Try each candidate (explicit override, cached address, then mDNS) until
-	// one answers: a stale cache entry or an unroutable advertised interface
-	// address should not abort the attempt.
-	var base string
-	var changed bool
-	var lastErr error
-	for candidate := range resolver.Resolve(ctx, *serverFlag, identity.KeyFingerprint(token)) {
-		cctx, cancel := context.WithTimeout(ctx, 5*time.Second)
-		ch, err := c.Claim(cctx, candidate, id, *force, true)
-		cancel()
-		if err != nil {
-			if errors.Is(err, client.ErrNoLiveAgent) && !*force {
-				return fmt.Errorf("no live agent for %q; re-run with --force to claim anyway", id)
-			}
-			slog.Debug("activate: candidate failed", "base", candidate, "error", err)
-			lastErr = err
-			continue
+	base, changed, err := activate(ctx,
+		func(ctx context.Context) iter.Seq[string] {
+			return resolver.Resolve(ctx, *serverFlag, identity.KeyFingerprint(token))
+		},
+		func(ctx context.Context, base string) (bool, error) {
+			return c.Claim(ctx, base, id, *force, true)
+		},
+	)
+	if err != nil {
+		if errors.Is(err, client.ErrNoLiveAgent) && !*force {
+			return fmt.Errorf("no live agent for %q; re-run with --force to claim anyway", id)
 		}
-		base, changed = candidate, ch
-		resolver.Save(base) // cache the working address for future invocations
-		break
+		return err
 	}
-	if base == "" {
-		if lastErr != nil {
-			return lastErr
-		}
-		return ctx.Err()
-	}
+	resolver.Save(base)
 
 	st, err := c.State(ctx, base)
 	if err != nil {
@@ -404,47 +440,40 @@ func activateCmd(ctx context.Context) error {
 
 // connectFlags holds the values bound by newConnectFlagSet.
 type connectFlags struct {
-	id             *string
-	serverFlag     *string
-	trigger        *string
-	settle         *time.Duration
-	switchRetries  *int
-	switchTimeout  *time.Duration
-	notifyCmd      *string
-	declareScreen  *commandList
-	declareHID     *commandList
-	onActivation   *commandList
-	onDeactivation *commandList
+	id             string
+	server         string
+	trigger        string
+	settle         time.Duration
+	switchRetries  int
+	switchTimeout  time.Duration
+	notifyCmd      string
+	declareScreen  commandList
+	declareHID     commandList
+	onActivation   commandList
+	onDeactivation commandList
 	noGuards       bool
 	displayMatch   string
 }
 
-// newConnectFlagSet builds connect's FlagSet and its bound values. connectCmd
-// and the service-install validator share it, so install never accepts a
-// syntax the runtime would reject. The darwin-only guard flags are gated on
-// runtime.GOOS, as before.
+// newConnectFlagSet builds connect's FlagSet and its bound values. Shared by
+// connectCmd and the service-install validator so install never accepts syntax
+// the runtime would reject.
 func newConnectFlagSet() (*flag.FlagSet, *connectFlags) {
 	fs := flag.NewFlagSet("connect", flag.ContinueOnError)
-	v := &connectFlags{
-		id:            fs.String("id", platform.DefaultID, "claimed identity"),
-		serverFlag:    fs.String("server", "", "server address HOST:PORT"),
-		trigger:       fs.String("trigger", "", fmt.Sprintf("required: comma-separated `NAME`s of --declare-hid devices to watch — run %s detect to list them", platform.ProgName)),
-		settle:        fs.Duration("settle", 2*time.Second, "attach must persist this long before claiming"),
-		switchRetries: fs.Int("switch-retries", 3, "re-runs of the commands, and new attempts at giving assignments away, that failed before giving up"),
-		switchTimeout: fs.Duration("switch-timeout", agent.DefaultSwitchTimeout, "bound on one --on-activation or --on-deactivation command, and on one write giving an assignment away, so a hung I²C write cannot freeze the agent"),
-		notifyCmd:     fs.String("notify-cmd", platform.DefaultNotifyCmd, "command run by the previous assignee when giving an assignment away still fails after the retries"),
-
-		declareScreen:  &commandList{},
-		declareHID:     &commandList{},
-		onActivation:   &commandList{},
-		onDeactivation: &commandList{},
-	}
-	fs.Var(v.declareScreen, "declare-screen", "this host shows the monitor `'NAME INPUT [TABLE]'` on INPUT; repeat per monitor; required by take-screen")
-	fs.Var(v.declareHID, "declare-hid", "the device `'NAME VID:PID[:SLOT] [host=N]'` reaches this host, on Easy-Switch channel N; repeat per device; take-hid takes those with a host=N")
-	fs.Var(v.onActivation, "on-activation", "run `COMMAND` when this host becomes the owner; repeat for several, they run in parallel (for an order, one sh -c 'a; b'); take-screen and take-hid are commands of this list only")
-	fs.Var(v.onActivation, "A", "short for --on-activation `COMMAND`")
-	fs.Var(v.onDeactivation, "on-deactivation", "run `COMMAND` when this host stops being the owner; repeat for several, they run in parallel (for an order, one sh -c 'a; b')")
-	fs.Var(v.onDeactivation, "D", "short for --on-deactivation `COMMAND`")
+	v := &connectFlags{}
+	fs.StringVar(&v.id, "id", platform.DefaultID, "claimed identity")
+	fs.StringVar(&v.server, "server", "", "server address HOST:PORT")
+	fs.StringVar(&v.trigger, "trigger", "", fmt.Sprintf("required: comma-separated `NAME`s of --declare-hid devices to watch — run %s detect to list them", platform.ProgName))
+	fs.DurationVar(&v.settle, "settle", 2*time.Second, "attach must persist this long before claiming")
+	fs.IntVar(&v.switchRetries, "switch-retries", 3, "re-runs of the commands, and new attempts at giving assignments away, that failed before giving up")
+	fs.DurationVar(&v.switchTimeout, "switch-timeout", agent.DefaultSwitchTimeout, "bound on one --on-activation or --on-deactivation command, and on one write giving an assignment away, so a hung I²C write cannot freeze the agent")
+	fs.StringVar(&v.notifyCmd, "notify-cmd", platform.DefaultNotifyCmd, "command run by the previous assignee when giving an assignment away still fails after the retries")
+	fs.Var(&v.declareScreen, "declare-screen", "this host shows the monitor `'NAME INPUT [TABLE]'` on INPUT; repeat per monitor; required by take-screen")
+	fs.Var(&v.declareHID, "declare-hid", "the device `'NAME VID:PID[:SLOT] [host=N]'` reaches this host, on Easy-Switch channel N; repeat per device; take-hid takes those with a host=N")
+	fs.Var(&v.onActivation, "on-activation", "run `COMMAND` when this host becomes the owner; repeat for several, they run in parallel (for an order, one sh -c 'a; b'); take-screen and take-hid are commands of this list only")
+	fs.Var(&v.onActivation, "A", "short for --on-activation `COMMAND`")
+	fs.Var(&v.onDeactivation, "on-deactivation", "run `COMMAND` when this host stops being the owner; repeat for several, they run in parallel (for an order, one sh -c 'a; b')")
+	fs.Var(&v.onDeactivation, "D", "short for --on-deactivation `COMMAND`")
 	if runtime.GOOS == "darwin" {
 		fs.BoolVar(&v.noGuards, "no-guards", false, "disable macOS AC-power and display guards")
 		fs.StringVar(&v.displayMatch, "display-match", "", "display name substring for the macOS guard (default: any external)")
@@ -461,7 +490,6 @@ func connectCmd(ctx context.Context) error {
 	if err := parseArgs(fs, os.Args[2:]); err != nil {
 		return err
 	}
-	// Validate declarations and split commands into argv slices (never shell strings).
 	wiring, err := validateConnect(fs, flags)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
@@ -472,10 +500,7 @@ func connectCmd(ctx context.Context) error {
 		return err
 	}
 
-	// On Linux NewGuard ignores its arguments and is always ok (an always-on
-	// desktop has no power/dock guards). On macOS it checks AC power and
-	// external display presence via screen.DisplayNames, injected here because
-	// platform is a leaf package and cannot import screen.
+	// platform is a leaf package and cannot import screen, so DisplayNames is injected.
 	guard := platform.NewGuard(flags.displayMatch, flags.noGuards, screen.DisplayNames)
 
 	if !wiring.takes {
@@ -488,11 +513,11 @@ func connectCmd(ctx context.Context) error {
 	}
 
 	deciderCfg := model.DeciderConfig{
-		ID:             *flags.id,
+		ID:             flags.id,
 		OnActivation:   flags.onActivation.argv,
 		OnDeactivation: flags.onDeactivation.argv,
-		Settle:         *flags.settle,
-		SwitchRetries:  *flags.switchRetries,
+		Settle:         flags.settle,
+		SwitchRetries:  flags.switchRetries,
 		RetrySpacing:   1 * time.Second,
 		ArrivalWindow:  10 * time.Second,
 		Cooldown:       5 * time.Second,
@@ -508,8 +533,8 @@ func connectCmd(ctx context.Context) error {
 	resolver := discover.NewResolver(filepath.Join(stateDir, "server"))
 
 	cfg := agent.Config{
-		ID:             *flags.id,
-		ExplicitServer: *flags.serverFlag,
+		ID:             flags.id,
+		ExplicitServer: flags.server,
 		KeyFP:          identity.KeyFingerprint(token),
 		Detector:       wiring.detector,
 		Guard:          guard,
@@ -528,8 +553,8 @@ func connectCmd(ctx context.Context) error {
 		HIDPresent: func(ctx context.Context, t hidpp.Target) (bool, error) {
 			return t.Present(ctx)
 		},
-		NotifyArgv:    platform.ShellArgv(*flags.notifyCmd),
-		SwitchTimeout: *flags.switchTimeout,
+		NotifyArgv:    platform.ShellArgv(flags.notifyCmd),
+		SwitchTimeout: flags.switchTimeout,
 		Resolver:      resolver,
 	}
 
@@ -538,62 +563,65 @@ func connectCmd(ctx context.Context) error {
 
 // wiring is what connect's flags declare about this host once they parse.
 type wiring struct {
-	screens []screen.Declaration
-	hids    []hidpp.Declaration
-	// detector watches --trigger, whose entries may name a declared device.
+	screens  []screen.Declaration
+	hids     []hidpp.Declaration
 	detector *detect.Detector
 	// takes reports whether -A holds a take-screen or take-hid.
 	takes bool
 }
 
-// validateConnect enforces connect's semantic rules once flags have parsed
-// (shared by connectCmd and service install/print): reject stray positional
-// arguments (pointing users of the old trailing `-- CMD` form to -A/-D),
-// require --trigger naming declared HID devices, parse --declare-screen and
-// --declare-hid with unique names per kind, and verify built-in take commands
-// are used only in -A, with no arguments, and paired with matching
-// declarations. `--declare-hid` without take-hid is allowed: this host still
-// watches the device or gives it away.
+// validateConnect checks connect's parsed flags and builds its wiring. Shared
+// by connectCmd and service install/print. Unlike --declare-screen,
+// --declare-hid without take-hid is allowed because this host may still watch
+// the device as a trigger or give it away.
 func validateConnect(fs *flag.FlagSet, v *connectFlags) (wiring, error) {
 	var w wiring
 	if args := fs.Args(); len(args) > 0 {
 		return w, fmt.Errorf("connect: unexpected argument %q: commands are given with -A/--on-activation and -D/--on-deactivation, one quoted string each (e.g. -A take-screen)", args[0])
 	}
-	if *v.trigger == "" {
+	if !state.ValidID(v.id) {
+		return w, fmt.Errorf("connect: invalid --id %q: must be 1-64 characters of [A-Za-z0-9._-] (not \".\" or \"..\")", v.id)
+	}
+	if v.settle < 0 {
+		return w, fmt.Errorf("connect: --settle must be >= 0, got %s", v.settle)
+	}
+	if v.switchRetries < 0 {
+		return w, fmt.Errorf("connect: --switch-retries must be >= 0, got %d", v.switchRetries)
+	}
+	if v.switchTimeout <= 0 {
+		return w, fmt.Errorf("connect: --switch-timeout must be > 0, got %s", v.switchTimeout)
+	}
+	if v.trigger == "" {
 		return w, fmt.Errorf("connect: --trigger is required (run `%s detect` to list candidates)", platform.ProgName)
 	}
 
-	seenScreens := map[string]bool{}
+	seenScreens := map[string]struct{}{}
 	for _, argv := range v.declareScreen.argv {
 		d, err := screen.ParseDeclaration(argv)
 		if err != nil {
 			return w, fmt.Errorf("connect: --declare-screen: %w", err)
 		}
 		key := strings.ToLower(d.Name)
-		if seenScreens[key] {
+		if _, dup := seenScreens[key]; dup {
 			return w, fmt.Errorf("connect: --declare-screen: the monitor %q is declared twice", d.Name)
 		}
-		seenScreens[key] = true
+		seenScreens[key] = struct{}{}
 		w.screens = append(w.screens, d)
 	}
-	seenHIDs := map[string]bool{}
+	named := make(map[string]hidpp.Target, len(v.declareHID.argv))
 	for _, argv := range v.declareHID.argv {
 		d, err := hidpp.ParseDeclaration(argv)
 		if err != nil {
 			return w, fmt.Errorf("connect: --declare-hid: %w", err)
 		}
-		if seenHIDs[d.Name] {
+		if _, dup := named[d.Name]; dup {
 			return w, fmt.Errorf("connect: --declare-hid: the device %q is declared twice", d.Name)
 		}
-		seenHIDs[d.Name] = true
+		named[d.Name] = d.Target
 		w.hids = append(w.hids, d)
 	}
-	named := make(map[string]hidpp.Target, len(w.hids))
-	for _, d := range w.hids {
-		named[d.Name] = d.Target
-	}
 	var err error
-	if w.detector, err = detect.NewDetector(*v.trigger, named); err != nil {
+	if w.detector, err = detect.NewDetector(v.trigger, named); err != nil {
 		return w, fmt.Errorf("connect: %w", err)
 	}
 
@@ -718,7 +746,7 @@ func splitCommand(s string) ([]string, error) {
 func detectCmd(ctx context.Context) error {
 	fs := flag.NewFlagSet("detect", flag.ContinueOnError)
 	fs.Usage = func() {
-		fmt.Fprintf(os.Stderr, "usage: %s detect\n", platform.ProgName)
+		_, _ = fmt.Fprintf(fs.Output(), "usage: %s detect\n", platform.ProgName)
 	}
 	if err := parseArgs(fs, os.Args[2:]); err != nil {
 		return err
