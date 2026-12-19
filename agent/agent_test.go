@@ -8,7 +8,6 @@ package agent
 
 import (
 	"context"
-	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -1074,108 +1073,27 @@ func TestHIDTakesSkipDevicesWithoutChannel(t *testing.T) {
 	}
 }
 
-// pipeAddr satisfies net.Addr for in-memory net.Pipe listeners.
-type pipeAddr string
-
-func (a pipeAddr) Network() string { return "pipe" }
-func (a pipeAddr) String() string  { return string(a) }
-
-// pipeListener is an in-memory net.Listener backed by net.Pipe so http.Server
-// and http.Client communicate entirely inside a testing/synctest bubble.
-type pipeListener struct {
-	addr   pipeAddr
-	conns  chan net.Conn
-	closed chan struct{}
-	once   sync.Once
-}
-
-func (l *pipeListener) Accept() (net.Conn, error) {
-	select {
-	case c := <-l.conns:
-		return c, nil
-	case <-l.closed:
-		return nil, net.ErrClosed
-	}
-}
-
-func (l *pipeListener) DialContext(ctx context.Context, _, _ string) (net.Conn, error) {
-	clientConn, serverConn := net.Pipe()
-	select {
-	case l.conns <- serverConn:
-		return clientConn, nil
-	case <-l.closed:
-		_ = clientConn.Close()
-		_ = serverConn.Close()
-		return nil, net.ErrClosed
-	case <-ctx.Done():
-		_ = clientConn.Close()
-		_ = serverConn.Close()
-		return nil, ctx.Err()
-	}
-}
-
-func (l *pipeListener) Close() error {
-	l.once.Do(func() { close(l.closed) })
-	return nil
-}
-
-func (l *pipeListener) Addr() net.Addr { return l.addr }
-
-func startPipeTLSServer(t *testing.T, addr string, h http.Handler) *pipeListener {
+// startTestMTLSServer starts an in-memory httptest.Server configured with
+// testToken's mutual-TLS server and client identities so it runs inside a
+// testing/synctest bubble with full certificate verification.
+func startTestMTLSServer(t *testing.T, h http.Handler) *http.Transport {
 	t.Helper()
-	tlsCfg, err := identity.ServerTLSConfig(testToken)
+	srvTLS, err := identity.ServerTLSConfig(testToken)
 	if err != nil {
 		t.Fatalf("ServerTLSConfig: %v", err)
 	}
-	ln := &pipeListener{
-		addr:   pipeAddr(addr),
-		conns:  make(chan net.Conn),
-		closed: make(chan struct{}),
-	}
-	baseCtx := t.Context()
-	srv := &http.Server{
-		Handler:     h,
-		BaseContext: func(net.Listener) context.Context { return baseCtx },
-	}
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		_ = srv.Serve(tls.NewListener(ln, tlsCfg))
-	}()
-	t.Cleanup(func() {
-		_ = srv.Shutdown(context.Background())
-		<-done
-	})
-	return ln
-}
-
-func pipeDialer(lns ...*pipeListener) func(context.Context, string, string) (net.Conn, error) {
-	byAddr := make(map[string]*pipeListener, len(lns))
-	for _, ln := range lns {
-		byAddr[string(ln.addr)] = ln
-	}
-	return func(ctx context.Context, network, addr string) (net.Conn, error) {
-		ln, ok := byAddr[addr]
-		if !ok {
-			return nil, fmt.Errorf("unknown test server %q", addr)
-		}
-		return ln.DialContext(ctx, network, addr)
-	}
-}
-
-func newPipeClient(t *testing.T, wrap func(*http.Transport) http.RoundTripper, lns ...*pipeListener) *client.Client {
-	t.Helper()
-	tr, err := client.NewTransport(testToken)
+	cliTLS, err := identity.ClientTLSConfig(testToken)
 	if err != nil {
-		t.Fatalf("NewTransport: %v", err)
+		t.Fatalf("ClientTLSConfig: %v", err)
 	}
-	t.Cleanup(tr.CloseIdleConnections)
-	tr.DialContext = pipeDialer(lns...)
-	var rt http.RoundTripper = tr
-	if wrap != nil {
-		rt = wrap(tr)
-	}
-	return client.NewWithTransport(rt)
+	srv := httptest.NewTestServer(t, h)
+	srv.TLS = srvTLS
+	baseCtx := t.Context()
+	srv.Config.BaseContext = func(net.Listener) context.Context { return baseCtx }
+	tr := srv.Client().Transport.(*http.Transport)
+	// Override httptest's default InsecureSkipVerify with the real mTLS config.
+	tr.TLSClientConfig = cliTLS
+	return tr
 }
 
 type roundTripperFunc func(*http.Request) (*http.Response, error)
@@ -1196,7 +1114,7 @@ func TestWatchRecovery(t *testing.T) {
 		advanceBubbleToCertValidity()
 
 		var waitCalls, stateCalls atomic.Int32
-		srv := startPipeTLSServer(t, "srv:443", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		baseTR := startTestMTLSServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if r.URL.Path == "/state" {
 				n := stateCalls.Add(1)
 				if n == 3 { // times out inside poll after the second wait wakes
@@ -1216,17 +1134,15 @@ func TestWatchRecovery(t *testing.T) {
 			<-r.Context().Done() // first wait times out; later waits block until cancel
 		}))
 
-		cl := newPipeClient(t, func(base *http.Transport) http.RoundTripper {
-			return roundTripperFunc(func(req *http.Request) (*http.Response, error) {
-				if req.URL.Path == "/wait" && waitCalls.Add(1) == 3 {
-					// Simulate host sleep jumping the wall clock past
-					// 2*WaitClientTimeout and breaking the wait socket.
-					time.Sleep(2*client.WaitClientTimeout + time.Second)
-					return nil, errors.New("connection reset after sleep")
-				}
-				return base.RoundTrip(req)
-			})
-		}, srv)
+		cl := client.NewWithTransport(roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+			if req.URL.Path == "/wait" && waitCalls.Add(1) == 3 {
+				// Simulate host sleep jumping the wall clock past
+				// 2*WaitClientTimeout and breaking the wait socket.
+				time.Sleep(2*client.WaitClientTimeout + time.Second)
+				return nil, errors.New("connection reset after sleep")
+			}
+			return baseTR.RoundTrip(req)
+		}))
 
 		a := newAgent(Config{
 			ID:             "linux",
@@ -1373,8 +1289,7 @@ func TestLoopDispatchSurvivesGenerationCancel(t *testing.T) {
 
 		s := server.NewServer(filepath.Join(dir, "server.json"), testToken)
 		s.SetWaiterCount("mac", 1)
-		srv := startPipeTLSServer(t, "srv:443", s.Handler())
-		cl := newPipeClient(t, nil, srv)
+		cl := client.NewWithTransport(startTestMTLSServer(t, s.Handler()))
 		lgTake := []state.Take{{Kind: state.KindScreen, Name: "LG", Input: "F4:50=D1"}}
 		if _, err := cl.Claim(t.Context(), "srv:443", "mac", true, false); err != nil {
 			t.Fatal(err)
@@ -1467,9 +1382,17 @@ func TestCandidateResolution(t *testing.T) {
 
 		s := server.NewServer(filepath.Join(dir, "state.json"), testToken)
 		s.SetWaiterCount("linux", 1)
-		liveSrv := startPipeTLSServer(t, "live:443", s.Handler())
-		firstSrv := startPipeTLSServer(t, "first:443", firstHandler)
-		cl := newPipeClient(t, nil, firstSrv, liveSrv)
+		byHost := map[string]http.RoundTripper{
+			"first:443": startTestMTLSServer(t, firstHandler),
+			"live:443":  startTestMTLSServer(t, s.Handler()),
+		}
+		cl := client.NewWithTransport(roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+			rt, ok := byHost[req.URL.Host]
+			if !ok {
+				return nil, fmt.Errorf("unknown test server %q", req.URL.Host)
+			}
+			return rt.RoundTrip(req)
+		}))
 
 		var yielded []string
 		a := newAgent(Config{

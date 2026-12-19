@@ -27,12 +27,12 @@ var (
 )
 
 func unprobedHID(vid, pid uint16, mfr, product string, ifaces ...ifaceUsage) probedDevice {
-	return probedDevice{hidDevice: hidDevice{
+	return probedDevice{
 		key:        deviceKey{vid: vid, pid: pid},
 		mfr:        mfr,
 		product:    product,
 		interfaces: ifaces,
-	}}
+	}
 }
 
 func renderDevicesText(t *testing.T, devices []probedDevice, w hostWiring) string {
@@ -118,13 +118,11 @@ func TestHasKeyboard(t *testing.T) {
 func TestRenderDevices(t *testing.T) {
 	devices := []probedDevice{
 		{
-			hidDevice: hidDevice{
-				key:        deviceKey{vid: 0x046d, pid: 0xc548},
-				mfr:        "Logitech",
-				product:    "USB Receiver",
-				interfaces: []ifaceUsage{kbdUsage, mouseUsage, rawUsage},
-			},
-			status: probeOK,
+			key:        deviceKey{vid: 0x046d, pid: 0xc548},
+			mfr:        "Logitech",
+			product:    "USB Receiver",
+			interfaces: []ifaceUsage{kbdUsage, mouseUsage, rawUsage},
+			status:     probeOK,
 			inv: &hidpp.Inventory{
 				Kind: hidpp.KindReceiver,
 				Paired: []hidpp.PairedDevice{
@@ -134,14 +132,12 @@ func TestRenderDevices(t *testing.T) {
 			},
 		},
 		{
-			hidDevice: hidDevice{
-				key:        deviceKey{vid: 0x046d, pid: 0xb023},
-				mfr:        "Logitech",
-				product:    "MX Master 3",
-				interfaces: []ifaceUsage{mouseUsage, rawUsage},
-			},
-			status: probeFailed,
-			err:    errPermission,
+			key:        deviceKey{vid: 0x046d, pid: 0xb023},
+			mfr:        "Logitech",
+			product:    "MX Master 3",
+			interfaces: []ifaceUsage{mouseUsage, rawUsage},
+			status:     probeFailed,
+			err:        errPermission,
 		},
 	}
 	out := renderDevicesText(t, devices, hostWiring{})
@@ -176,7 +172,7 @@ func TestRenderDevices(t *testing.T) {
 			t.Errorf("HID++ claimed for a device whose scan failed: %q", line)
 		}
 	}
-	for _, line := range strings.Split(out, "\n") {
+	for line := range strings.SplitSeq(out, "\n") {
 		if n := utf8.RuneCountInString(line); n > 80 {
 			t.Errorf("line is %d columns, it wraps in an 80-column terminal: %q", n, line)
 		}
@@ -240,14 +236,12 @@ func TestRenderSuggestionsFiltersVIDZero(t *testing.T) {
 
 func probedReceiver(pid uint16, paired ...hidpp.PairedDevice) probedDevice {
 	return probedDevice{
-		hidDevice: hidDevice{
-			key:        deviceKey{vid: 0x046d, pid: pid},
-			mfr:        "Logitech",
-			product:    "USB Receiver",
-			interfaces: []ifaceUsage{{0x01, 0x06}, {0xFF43, 0x02}},
-		},
-		status: probeOK,
-		inv:    &hidpp.Inventory{Kind: hidpp.KindReceiver, Paired: paired},
+		key:        deviceKey{vid: 0x046d, pid: pid},
+		mfr:        "Logitech",
+		product:    "USB Receiver",
+		interfaces: []ifaceUsage{{0x01, 0x06}, {0xFF43, 0x02}},
+		status:     probeOK,
+		inv:        &hidpp.Inventory{Kind: hidpp.KindReceiver, Paired: paired},
 	}
 }
 
@@ -257,14 +251,12 @@ func probedDirect(pid uint16, kind hidpp.Kind) probedDevice {
 		usage, product = ifaceUsage{0x01, 0x02}, "MX Master 3S"
 	}
 	return probedDevice{
-		hidDevice: hidDevice{
-			key:        deviceKey{vid: 0x046d, pid: pid},
-			mfr:        "Logitech",
-			product:    product,
-			interfaces: []ifaceUsage{usage, {0xFF43, 0x02}},
-		},
-		status: probeOK,
-		inv:    &hidpp.Inventory{Kind: kind, ChangeHost: hidpp.ChangeHostSupported},
+		key:        deviceKey{vid: 0x046d, pid: pid},
+		mfr:        "Logitech",
+		product:    product,
+		interfaces: []ifaceUsage{usage, {0xFF43, 0x02}},
+		status:     probeOK,
+		inv:        &hidpp.Inventory{Kind: kind, ChangeHost: hidpp.ChangeHostSupported},
 	}
 }
 

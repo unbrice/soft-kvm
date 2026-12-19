@@ -151,10 +151,10 @@ func readInput(ctx context.Context, run Runner, model string, once bool) (uint8,
 		// Only a normal non-zero exit from ddcutil means the monitor stopped
 		// answering DDC/CI; cancellation, timeouts, exec failures, and signal
 		// death are real errors.
-		var exitErr *exec.ExitError
-		if !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) &&
-			errors.As(err, &exitErr) && exitErr.ExitCode() > 0 {
-			return 0, false, nil
+		if !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
+			if exitErr, ok := errors.AsType[*exec.ExitError](err); ok && exitErr.ExitCode() > 0 {
+				return 0, false, nil
+			}
 		}
 		return 0, false, err
 	}

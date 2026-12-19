@@ -8,7 +8,6 @@ package server
 
 import (
 	"context"
-	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -24,6 +23,7 @@ import (
 	"time"
 	"unicode"
 	"unicode/utf8"
+	"uuid"
 
 	"github.com/unbrice/soft-kvm/hidpp"
 	"github.com/unbrice/soft-kvm/identity"
@@ -93,7 +93,7 @@ func NewServer(statePath, token string) *Server {
 		since:       persisted.Since,
 		activation:  persisted.Activation,
 		assignments: make(map[state.AssignmentKey]state.StoredAssignment, len(persisted.Assignments)),
-		serverID:    newUUID(),
+		serverID:    uuid.NewV4().String(),
 		waiters:     make(map[string]int),
 		lastWait:    make(map[string]time.Time),
 		broadcast:   make(chan struct{}),
@@ -159,17 +159,6 @@ func (s *Server) WaiterCount(id string) int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.waiters[id]
-}
-
-// newUUID returns a random UUIDv4 as a hyphenated hex string.
-func newUUID() string {
-	var b [16]byte
-	if _, err := rand.Read(b[:]); err != nil {
-		panic(fmt.Errorf("crypto/rand.Read: %w", err))
-	}
-	b[6] = (b[6] & 0x0f) | 0x40
-	b[8] = (b[8] & 0x3f) | 0x80
-	return fmt.Sprintf("%x-%x-%x-%x-%x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16])
 }
 
 // Handler returns the http.Handler for the coordinator endpoints.

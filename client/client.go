@@ -52,7 +52,7 @@ var (
 
 // StatusError is returned for non-2xx coordinator responses; Err wraps known
 // sentinels (ErrNoLiveAgent, ErrNotOwner) so errors.Is matches alongside
-// errors.As for *StatusError.
+// errors.AsType[*StatusError].
 type StatusError struct {
 	Method  string
 	Path    string
@@ -76,9 +76,11 @@ func (e *StatusError) Unwrap() error { return e.Err }
 
 // IsClientError reports whether err wraps a 4xx coordinator StatusError.
 func IsClientError(err error) bool {
-	var se *StatusError
-	return errors.As(err, &se) && se != nil &&
-		se.Code >= http.StatusBadRequest && se.Code < http.StatusInternalServerError
+	se, ok := errors.AsType[*StatusError](err)
+	if !ok || se == nil {
+		return false
+	}
+	return se.Code >= http.StatusBadRequest && se.Code < http.StatusInternalServerError
 }
 
 // Client speaks the coordinator HTTP API.

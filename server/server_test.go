@@ -13,6 +13,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -20,6 +21,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/unbrice/soft-kvm/client"
@@ -32,10 +34,41 @@ const testToken = "test-token-12345"
 
 type testEnv struct {
 	s    *server.Server
-	srv  *httptest.Server
 	c    *client.Client
 	raw  *http.Client
 	base string
+}
+
+// runSync runs fn inside a testing/synctest bubble whose fake clock has been
+// advanced into identity's certificate validity window (2026-2126).
+func runSync(t *testing.T, fn func(*testing.T)) {
+	t.Helper()
+	synctest.Test(t, func(t *testing.T) {
+		if d := time.Until(time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC)); d > 0 {
+			time.Sleep(d)
+		}
+		fn(t)
+	})
+}
+
+func newMTLSClient(t *testing.T, h http.Handler, serverToken, clientToken string) *http.Client {
+	t.Helper()
+	srvTLS, err := identity.ServerTLSConfig(serverToken)
+	if err != nil {
+		t.Fatalf("ServerTLSConfig: %v", err)
+	}
+	cliTLS, err := identity.ClientTLSConfig(clientToken)
+	if err != nil {
+		t.Fatalf("ClientTLSConfig: %v", err)
+	}
+	srv := httptest.NewTestServer(t, h)
+	srv.TLS = srvTLS
+	baseCtx := t.Context()
+	srv.Config.BaseContext = func(net.Listener) context.Context { return baseCtx }
+	hc := srv.Client()
+	// Override httptest's default InsecureSkipVerify with the real mTLS config.
+	hc.Transport.(*http.Transport).TLSClientConfig = cliTLS
+	return hc
 }
 
 func newTestEnv(t *testing.T) *testEnv {
@@ -48,42 +81,18 @@ func newTestEnvAt(t *testing.T, statePath string) *testEnv {
 	s := server.NewServer(statePath, testToken)
 	s.SetWaitTimeout(200 * time.Millisecond)
 
-	tlsCfg, err := identity.ServerTLSConfig(testToken)
-	if err != nil {
-		t.Fatalf("ServerTLSConfig: %v", err)
-	}
-	srv := httptest.NewUnstartedServer(s.Handler())
-	srv.TLS = tlsCfg
-	srv.StartTLS()
-	t.Cleanup(srv.Close)
-
-	c, err := client.NewClient(testToken)
-	if err != nil {
-		t.Fatalf("NewClient: %v", err)
-	}
+	raw := newMTLSClient(t, s.Handler(), testToken, testToken)
 	return &testEnv{
 		s:    s,
-		srv:  srv,
-		c:    c,
-		raw:  testHTTPClient(t, testToken),
-		base: srv.Listener.Addr().String(),
+		c:    client.NewWithTransport(raw.Transport),
+		raw:  raw,
+		base: "example.com",
 	}
-}
-
-func testHTTPClient(t *testing.T, token string) *http.Client {
-	t.Helper()
-	tlsCfg, err := identity.ClientTLSConfig(token)
-	if err != nil {
-		t.Fatalf("ClientTLSConfig: %v", err)
-	}
-	tr := &http.Transport{TLSClientConfig: tlsCfg}
-	t.Cleanup(tr.CloseIdleConnections)
-	return &http.Client{Transport: tr}
 }
 
 func (e *testEnv) do(t *testing.T, method, path string, body io.Reader) *http.Response {
 	t.Helper()
-	req, err := http.NewRequestWithContext(t.Context(), method, e.srv.URL+path, body)
+	req, err := http.NewRequestWithContext(t.Context(), method, "https://"+e.base+path, body)
 	if err != nil {
 		t.Fatalf("NewRequest: %v", err)
 	}
@@ -102,8 +111,9 @@ func (e *testEnv) claim(t *testing.T, id string) {
 	}
 }
 
-// startWait opens GET /wait?epoch=N&id=ID in the background, blocks until the
-// server registers the waiter, and returns a function that awaits the response.
+// startWait opens GET /wait?epoch=N&id=ID in the background inside a synctest
+// bubble, blocks until the server registers the waiter, and returns a function
+// that awaits the response.
 func (e *testEnv) startWait(t *testing.T, epoch int64, id string) func() *http.Response {
 	t.Helper()
 	want := e.s.WaiterCount(id) + 1
@@ -115,7 +125,7 @@ func (e *testEnv) startWait(t *testing.T, epoch int64, id string) func() *http.R
 	ch := make(chan result, 1)
 	go func() {
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet,
-			fmt.Sprintf("%s/wait?epoch=%d&id=%s", e.srv.URL, epoch, id), nil)
+			fmt.Sprintf("https://%s/wait?epoch=%d&id=%s", e.base, epoch, id), nil)
 		if err != nil {
 			ch <- result{err: err}
 			return
@@ -124,8 +134,8 @@ func (e *testEnv) startWait(t *testing.T, epoch int64, id string) func() *http.R
 		ch <- result{resp, err}
 	}()
 
-	deadline := time.Now().Add(time.Second)
-	for e.s.WaiterCount(id) < want {
+	synctest.Wait()
+	if got := e.s.WaiterCount(id); got < want {
 		select {
 		case r := <-ch:
 			if r.err != nil {
@@ -134,11 +144,8 @@ func (e *testEnv) startWait(t *testing.T, epoch int64, id string) func() *http.R
 			_ = r.resp.Body.Close()
 			t.Fatalf("GET /wait returned early with status %d", r.resp.StatusCode)
 		default:
+			t.Fatalf("waiter count for %q is %d, want %d", id, got, want)
 		}
-		if time.Now().After(deadline) {
-			t.Fatalf("waiter count for %q is %d, want %d", id, e.s.WaiterCount(id), want)
-		}
-		time.Sleep(5 * time.Millisecond)
 	}
 
 	return func() *http.Response {
@@ -184,62 +191,68 @@ func hidTake(name string, channel uint8, arrived bool) state.Take {
 }
 
 func TestServerClaimPersists(t *testing.T) {
-	statePath := filepath.Join(t.TempDir(), "state.json")
-	e := newTestEnvAt(t, statePath)
+	runSync(t, func(t *testing.T) {
+		statePath := filepath.Join(t.TempDir(), "state.json")
+		e := newTestEnvAt(t, statePath)
 
-	// The server only accepts a claim for a live id (or with force=true).
-	waitResp := e.startWait(t, 0, "mac")
+		// The server only accepts a claim for a live id (or with force=true).
+		waitResp := e.startWait(t, 0, "mac")
 
-	var claim map[string]any
-	mustJSON(t, e.do(t, http.MethodPost, "/claim/mac", nil), http.StatusOK, &claim)
-	if claim["changed"] != true || claim["epoch"] != float64(1) || claim["owner"] != "mac" {
-		t.Fatalf("unexpected claim response: %+v", claim)
-	}
-	mustStatus(t, waitResp(), http.StatusOK)
+		var claim map[string]any
+		mustJSON(t, e.do(t, http.MethodPost, "/claim/mac", nil), http.StatusOK, &claim)
+		if claim["changed"] != true || claim["epoch"] != float64(1) || claim["owner"] != "mac" {
+			t.Fatalf("unexpected claim response: %+v", claim)
+		}
+		mustStatus(t, waitResp(), http.StatusOK)
 
-	// A new server on the same state path reloads the persisted owner/epoch.
-	s2 := server.NewServer(statePath, testToken)
-	st := s2.CurrentState()
-	if st.Owner != "mac" || st.Epoch != 1 {
-		t.Fatalf("reloaded state mismatch: %+v", st)
-	}
+		// A new server on the same state path reloads the persisted owner/epoch.
+		s2 := server.NewServer(statePath, testToken)
+		st := s2.CurrentState()
+		if st.Owner != "mac" || st.Epoch != 1 {
+			t.Fatalf("reloaded state mismatch: %+v", st)
+		}
+	})
 }
 
 func TestServerClaimIdempotent(t *testing.T) {
-	e := newTestEnv(t)
+	runSync(t, func(t *testing.T) {
+		e := newTestEnv(t)
 
-	wait1 := e.startWait(t, 0, "mac")
-	mustStatus(t, e.do(t, http.MethodPost, "/claim/mac", nil), http.StatusOK)
-	mustStatus(t, wait1(), http.StatusOK)
+		wait1 := e.startWait(t, 0, "mac")
+		mustStatus(t, e.do(t, http.MethodPost, "/claim/mac", nil), http.StatusOK)
+		mustStatus(t, wait1(), http.StatusOK)
 
-	// Re-claims at the current epoch must neither bump epoch nor wake waiters.
-	wait2 := e.startWait(t, 1, "mac")
-	for i := range 50 {
-		var body map[string]any
-		mustJSON(t, e.do(t, http.MethodPost, "/claim/mac", nil), http.StatusOK, &body)
-		if body["changed"] != false || body["epoch"] != float64(1) {
-			t.Fatalf("re-claim %d moved epoch: %+v", i, body)
+		// Re-claims at the current epoch must neither bump epoch nor wake waiters.
+		wait2 := e.startWait(t, 1, "mac")
+		for i := range 50 {
+			var body map[string]any
+			mustJSON(t, e.do(t, http.MethodPost, "/claim/mac", nil), http.StatusOK, &body)
+			if body["changed"] != false || body["epoch"] != float64(1) {
+				t.Fatalf("re-claim %d moved epoch: %+v", i, body)
+			}
 		}
-	}
-	mustStatus(t, wait2(), http.StatusNoContent)
+		mustStatus(t, wait2(), http.StatusNoContent)
+	})
 }
 
 func TestServerWaitWokenByClaim(t *testing.T) {
-	e := newTestEnv(t)
+	runSync(t, func(t *testing.T) {
+		e := newTestEnv(t)
 
-	wait1 := e.startWait(t, 0, "mac")
-	wait2 := e.startWait(t, 0, "mac")
+		wait1 := e.startWait(t, 0, "mac")
+		wait2 := e.startWait(t, 0, "mac")
 
-	// Claim linux with force because no linux agent is currently live.
-	mustStatus(t, e.do(t, http.MethodPost, "/claim/linux?force=true", nil), http.StatusOK)
+		// Claim linux with force because no linux agent is currently live.
+		mustStatus(t, e.do(t, http.MethodPost, "/claim/linux?force=true", nil), http.StatusOK)
 
-	for _, waitResp := range []func() *http.Response{wait1, wait2} {
-		var body map[string]any
-		mustJSON(t, waitResp(), http.StatusOK, &body)
-		if body["owner"] != "linux" || body["epoch"] != float64(1) {
-			t.Fatalf("waiter got wrong state: %+v", body)
+		for _, waitResp := range []func() *http.Response{wait1, wait2} {
+			var body map[string]any
+			mustJSON(t, waitResp(), http.StatusOK, &body)
+			if body["owner"] != "linux" || body["epoch"] != float64(1) {
+				t.Fatalf("waiter got wrong state: %+v", body)
+			}
 		}
-	}
+	})
 }
 
 func TestServerWaitStaleEpoch(t *testing.T) {
@@ -258,37 +271,41 @@ func TestServerWaitStaleEpoch(t *testing.T) {
 }
 
 func TestServerWaitTimeout(t *testing.T) {
-	e := newTestEnv(t)
+	runSync(t, func(t *testing.T) {
+		e := newTestEnv(t)
 
-	start := time.Now()
-	mustStatus(t, e.do(t, http.MethodGet, "/wait?epoch=0&id=mac", nil), http.StatusNoContent)
-	if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
-		t.Fatalf("wait took too long: %v", elapsed)
-	}
+		start := time.Now()
+		mustStatus(t, e.do(t, http.MethodGet, "/wait?epoch=0&id=mac", nil), http.StatusNoContent)
+		if elapsed := time.Since(start); elapsed < 200*time.Millisecond || elapsed > 500*time.Millisecond {
+			t.Fatalf("wait elapsed = %v, want ~200ms", elapsed)
+		}
+	})
 }
 
 func TestServerStateLive(t *testing.T) {
-	e := newTestEnv(t)
+	runSync(t, func(t *testing.T) {
+		e := newTestEnv(t)
 
-	// No waiters yet; live map contains only the owner key.
-	st := e.s.CurrentState()
-	if st.Live == nil {
-		t.Fatal("live map is nil")
-	}
-	if _, ok := st.Live[st.Owner]; !ok {
-		t.Fatalf("owner key missing from live map: %+v", st.Live)
-	}
+		// No waiters yet; live map contains only the owner key.
+		st := e.s.CurrentState()
+		if st.Live == nil {
+			t.Fatal("live map is nil")
+		}
+		if _, ok := st.Live[st.Owner]; !ok {
+			t.Fatalf("owner key missing from live map: %+v", st.Live)
+		}
 
-	waitResp := e.startWait(t, 0, "mac")
-	if !e.s.CurrentState().Live["mac"] {
-		t.Fatalf("mac not live while waiting: %+v", e.s.CurrentState().Live)
-	}
+		waitResp := e.startWait(t, 0, "mac")
+		if !e.s.CurrentState().Live["mac"] {
+			t.Fatalf("mac not live while waiting: %+v", e.s.CurrentState().Live)
+		}
 
-	// Let the wait time out; mac stays live for LiveGraceTime afterward.
-	mustStatus(t, waitResp(), http.StatusNoContent)
-	if st = e.s.CurrentState(); !st.Live["mac"] {
-		t.Fatalf("mac not live inside the grace: %+v", st.Live)
-	}
+		// Let the wait time out; mac stays live for LiveGraceTime afterward.
+		mustStatus(t, waitResp(), http.StatusNoContent)
+		if st = e.s.CurrentState(); !st.Live["mac"] {
+			t.Fatalf("mac not live inside the grace: %+v", st.Live)
+		}
+	})
 }
 
 func TestServerAuth(t *testing.T) {
@@ -298,8 +315,8 @@ func TestServerAuth(t *testing.T) {
 	mustStatus(t, e.do(t, http.MethodGet, "/state", nil), http.StatusOK)
 
 	// A client with a different token fails at the TLS handshake.
-	badClient := testHTTPClient(t, "wrong-token")
-	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, e.srv.URL+"/state", nil)
+	badClient := newMTLSClient(t, e.s.Handler(), testToken, "wrong-token")
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "https://"+e.base+"/state", nil)
 	if err != nil {
 		t.Fatalf("NewRequest: %v", err)
 	}
@@ -417,38 +434,40 @@ func TestServerRunShutdown(t *testing.T) {
 }
 
 func TestServerClaimActivation(t *testing.T) {
-	e := newTestEnv(t)
+	runSync(t, func(t *testing.T) {
+		e := newTestEnv(t)
 
-	e.claim(t, "linux")
-	if st := e.s.CurrentState(); st.Owner != "linux" || st.Activation != 1 || st.Epoch != 1 {
-		t.Fatalf("after first claim: %+v", st)
-	}
+		e.claim(t, "linux")
+		if st := e.s.CurrentState(); st.Owner != "linux" || st.Activation != 1 || st.Epoch != 1 {
+			t.Fatalf("after first claim: %+v", st)
+		}
 
-	// An idempotent re-claim moves nothing.
-	if changed, err := e.c.Claim(t.Context(), e.base, "linux", false, false); err != nil || changed {
-		t.Fatalf("re-claim = %v, %v; want unchanged", changed, err)
-	}
-	if st := e.s.CurrentState(); st.Activation != 1 || st.Epoch != 1 {
-		t.Fatalf("re-claim moved the state: %+v", st)
-	}
+		// An idempotent re-claim moves nothing.
+		if changed, err := e.c.Claim(t.Context(), e.base, "linux", false, false); err != nil || changed {
+			t.Fatalf("re-claim = %v, %v; want unchanged", changed, err)
+		}
+		if st := e.s.CurrentState(); st.Activation != 1 || st.Epoch != 1 {
+			t.Fatalf("re-claim moved the state: %+v", st)
+		}
 
-	// A retake of the same owner bumps activation and epoch, keeps Since, and wakes waiters.
-	waitResp := e.startWait(t, 1, "linux")
-	since := e.s.CurrentState().Since
-	if changed, err := e.c.Claim(t.Context(), e.base, "linux", false, true); err != nil || !changed {
-		t.Fatalf("retake = %v, %v; want changed", changed, err)
-	}
-	mustStatus(t, waitResp(), http.StatusOK)
-	st := e.s.CurrentState()
-	if st.Owner != "linux" || st.Activation != 2 || st.Epoch != 2 || !st.Since.Equal(since) {
-		t.Fatalf("after retake: %+v (since was %v)", st, since)
-	}
+		// A retake of the same owner bumps activation and epoch, keeps Since, and wakes waiters.
+		waitResp := e.startWait(t, 1, "linux")
+		since := e.s.CurrentState().Since
+		if changed, err := e.c.Claim(t.Context(), e.base, "linux", false, true); err != nil || !changed {
+			t.Fatalf("retake = %v, %v; want changed", changed, err)
+		}
+		mustStatus(t, waitResp(), http.StatusOK)
+		st := e.s.CurrentState()
+		if st.Owner != "linux" || st.Activation != 2 || st.Epoch != 2 || !st.Since.Equal(since) {
+			t.Fatalf("after retake: %+v (since was %v)", st, since)
+		}
 
-	// A change of owner bumps both again.
-	e.claim(t, "mac")
-	if st := e.s.CurrentState(); st.Owner != "mac" || st.Activation != 3 || st.Epoch != 3 {
-		t.Fatalf("after owner change: %+v", st)
-	}
+		// A change of owner bumps both again.
+		e.claim(t, "mac")
+		if st := e.s.CurrentState(); st.Owner != "mac" || st.Activation != 3 || st.Epoch != 3 {
+			t.Fatalf("after owner change: %+v", st)
+		}
+	})
 }
 
 // The liveness rule applies to a retake as it does to a claim.
@@ -650,52 +669,54 @@ func TestServerTakeValidation(t *testing.T) {
 }
 
 func TestServerArrived(t *testing.T) {
-	e := newTestEnv(t)
+	runSync(t, func(t *testing.T) {
+		e := newTestEnv(t)
 
-	e.claim(t, "mac")
-	if err := e.c.Take(t.Context(), e.base, "mac", 1, []state.Take{hidTake("mouse", 3, false), screenTake("LG", "60:51=0F")}); err != nil {
-		t.Fatal(err)
-	}
-	epoch := e.s.CurrentState().Epoch
-	seq := e.s.CurrentState().Assignments[0].Seq
-	screenSeq := e.s.CurrentState().Assignments[1].Seq
-
-	// None of these matches a current HID assignment of the sender: ignored, 200.
-	for name, a := range map[string]struct {
-		id string
-		a  state.Arrival
-	}{
-		"another host":      {"linux", state.Arrival{Kind: "hid", Name: "mouse", Seq: seq}},
-		"stale seq":         {"mac", state.Arrival{Kind: "hid", Name: "mouse", Seq: seq - 1}},
-		"unknown name":      {"mac", state.Arrival{Kind: "hid", Name: "pen", Seq: seq}},
-		"wrong kind":        {"mac", state.Arrival{Kind: "screen", Name: "mouse", Seq: seq}},
-		"screen assignment": {"mac", state.Arrival{Kind: "screen", Name: "LG", Seq: screenSeq}},
-	} {
-		if err := e.c.Arrived(t.Context(), e.base, a.id, a.a); err != nil {
-			t.Fatalf("%s: %v", name, err)
+		e.claim(t, "mac")
+		if err := e.c.Take(t.Context(), e.base, "mac", 1, []state.Take{hidTake("mouse", 3, false), screenTake("LG", "60:51=0F")}); err != nil {
+			t.Fatal(err)
 		}
-		if got := e.s.CurrentState(); got.Epoch != epoch || got.Assignments[0].Arrived || got.Assignments[1].Arrived {
-			t.Fatalf("%s moved the state: %+v", name, got)
+		epoch := e.s.CurrentState().Epoch
+		seq := e.s.CurrentState().Assignments[0].Seq
+		screenSeq := e.s.CurrentState().Assignments[1].Seq
+
+		// None of these matches a current HID assignment of the sender: ignored, 200.
+		for name, a := range map[string]struct {
+			id string
+			a  state.Arrival
+		}{
+			"another host":      {"linux", state.Arrival{Kind: "hid", Name: "mouse", Seq: seq}},
+			"stale seq":         {"mac", state.Arrival{Kind: "hid", Name: "mouse", Seq: seq - 1}},
+			"unknown name":      {"mac", state.Arrival{Kind: "hid", Name: "pen", Seq: seq}},
+			"wrong kind":        {"mac", state.Arrival{Kind: "screen", Name: "mouse", Seq: seq}},
+			"screen assignment": {"mac", state.Arrival{Kind: "screen", Name: "LG", Seq: screenSeq}},
+		} {
+			if err := e.c.Arrived(t.Context(), e.base, a.id, a.a); err != nil {
+				t.Fatalf("%s: %v", name, err)
+			}
+			if got := e.s.CurrentState(); got.Epoch != epoch || got.Assignments[0].Arrived || got.Assignments[1].Arrived {
+				t.Fatalf("%s moved the state: %+v", name, got)
+			}
 		}
-	}
 
-	waitResp := e.startWait(t, epoch, "linux")
-	if err := e.c.Arrived(t.Context(), e.base, "mac", state.Arrival{Kind: "hid", Name: "mouse", Seq: seq}); err != nil {
-		t.Fatal(err)
-	}
-	mustStatus(t, waitResp(), http.StatusOK)
-	got := e.s.CurrentState()
-	if h := got.Assignments[0]; !h.Arrived || h.Seq != seq || got.Epoch != epoch+1 {
-		t.Fatalf("after arrival: %+v, epoch %d", h, got.Epoch)
-	}
+		waitResp := e.startWait(t, epoch, "linux")
+		if err := e.c.Arrived(t.Context(), e.base, "mac", state.Arrival{Kind: "hid", Name: "mouse", Seq: seq}); err != nil {
+			t.Fatal(err)
+		}
+		mustStatus(t, waitResp(), http.StatusOK)
+		got := e.s.CurrentState()
+		if h := got.Assignments[0]; !h.Arrived || h.Seq != seq || got.Epoch != epoch+1 {
+			t.Fatalf("after arrival: %+v, epoch %d", h, got.Epoch)
+		}
 
-	// A second report of the same arrival changes nothing.
-	if err := e.c.Arrived(t.Context(), e.base, "mac", state.Arrival{Kind: "hid", Name: "mouse", Seq: seq}); err != nil {
-		t.Fatal(err)
-	}
-	if e.s.CurrentState().Epoch != epoch+1 {
-		t.Fatal("a repeated arrival moved the epoch")
-	}
+		// A second report of the same arrival changes nothing.
+		if err := e.c.Arrived(t.Context(), e.base, "mac", state.Arrival{Kind: "hid", Name: "mouse", Seq: seq}); err != nil {
+			t.Fatal(err)
+		}
+		if e.s.CurrentState().Epoch != epoch+1 {
+			t.Fatal("a repeated arrival moved the epoch")
+		}
+	})
 }
 
 func TestServerAssignmentsPersist(t *testing.T) {

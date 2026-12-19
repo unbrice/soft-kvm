@@ -112,8 +112,7 @@ func TestMatchReply(t *testing.T) {
 	// A matching error reply yields an *Error carrying the code. The error
 	// indicator sits in the sub-ID byte of a normal short/long report.
 	_, err = matchReply([]byte{reportShort, devIdx, errSubShort, featIdx, fnSw, 0x02, 0x00}, devIdx, featIdx, fn, sw)
-	var herr *Error
-	if !errors.As(err, &herr) || herr.Code != 0x02 {
+	if herr, ok := errors.AsType[*Error](err); !ok || herr.Code != 0x02 {
 		t.Errorf("error reply = %v, want *Error{Code:2}", err)
 	}
 
@@ -157,8 +156,7 @@ func TestMatchRegisterReply(t *testing.T) {
 	// A 1.0 error reply (empty slot) yields an *Error carrying the code.
 	_, err = matchRegisterReply(
 		[]byte{reportShort, devIdx, errSubShort, subRegReadLong, addr, 0x03}, devIdx, subRegReadLong, addr, subreg)
-	var herr *Error
-	if !errors.As(err, &herr) || herr.Code != 0x03 {
+	if herr, ok := errors.AsType[*Error](err); !ok || herr.Code != 0x03 {
 		t.Errorf("error reply = %v, want *Error{Code:3}", err)
 	}
 
@@ -343,8 +341,7 @@ func TestRequest(t *testing.T) {
 		fake := &fakeConn{wantID: reportShort,
 			reply: []byte{reportShort, devIdx, errSubShort, featIdx, fnSw, 0x02}}
 		_, err := request(t, &conn{dev: fake})
-		var herr *Error
-		if !errors.As(err, &herr) || herr.Code != 0x02 {
+		if herr, ok := errors.AsType[*Error](err); !ok || herr.Code != 0x02 {
 			t.Fatalf("request error = %v, want *Error{Code:2}", err)
 		}
 	})
@@ -531,8 +528,8 @@ func TestSetHost(t *testing.T) {
 		fnSw := uint8(fnSetHost)<<4 | swIDMin
 		c := &conn{dev: &fakeConn{wantID: reportShort,
 			reply: []byte{reportShort, devIdx, errSubShort, featIdx, fnSw, 0x06}}}
-		var herr *Error
-		if err := c.setHost(t.Context(), featIdx, devIdx, host); !errors.As(err, &herr) {
+		err := c.setHost(t.Context(), featIdx, devIdx, host)
+		if _, ok := errors.AsType[*Error](err); !ok {
 			t.Errorf("setHost = %v, want *Error", err)
 		}
 	})
@@ -935,10 +932,10 @@ func TestMoveTo(t *testing.T) {
 	})
 
 	runSync(t, "a sleeping slot that flushes duplicate IRoot replies on wake still moves", func(t *testing.T) {
-		fake := &sleepingBoltSlot{emuConn: emuConn{
+		fake := &sleepingBoltSlot{
 			direct: &emuDevice{kind: KindReceiver},
 			slots:  map[uint8]emuDevice{5: {kind: KindMouse, changeHost: true}},
-		}}
+		}
 		// Also queue a kernel hid-logitech-hidpp reply (swID 0x01) on the shared hidraw stream.
 		fake.push([]byte{reportLong, 5, 0x00, fnGetFeature<<4 | 0x01, 0x00, 0x00, 0x00})
 
@@ -973,8 +970,7 @@ func TestMoveTo(t *testing.T) {
 	runSync(t, "a HID++ error reply to setHost is a failure", func(t *testing.T) {
 		emu := &emuConn{direct: &emuDevice{kind: KindMouse, changeHost: true, setHostErr: 0x06}}
 		sent, err := (&conn{dev: emu}).moveTo(t.Context(), Target{VID: 0x046d, PID: 0xb035}, 1)
-		var herr *Error
-		if !sent || !errors.As(err, &herr) {
+		if _, ok := errors.AsType[*Error](err); !sent || !ok {
 			t.Fatalf("moveTo = %v, %v; want sent with a *Error", sent, err)
 		}
 	})

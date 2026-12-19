@@ -17,6 +17,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/unbrice/soft-kvm/client"
@@ -27,17 +28,29 @@ import (
 
 const clientTestToken = "client-test-token"
 
-func startTLSHandler(t *testing.T, h http.Handler) (*client.Client, string) {
+func startTLSHandlerWithTokens(t *testing.T, h http.Handler, serverToken, clientToken string) (*client.Client, string) {
 	t.Helper()
-	tlsCfg, err := identity.ServerTLSConfig(clientTestToken)
+	srvTLS, err := identity.ServerTLSConfig(serverToken)
 	if err != nil {
 		t.Fatalf("ServerTLSConfig: %v", err)
 	}
-	srv := httptest.NewUnstartedServer(h)
-	srv.TLS = tlsCfg
-	srv.StartTLS()
-	t.Cleanup(srv.Close)
-	return newTestClient(t, clientTestToken), srv.Listener.Addr().String()
+	cliTLS, err := identity.ClientTLSConfig(clientToken)
+	if err != nil {
+		t.Fatalf("ClientTLSConfig: %v", err)
+	}
+	srv := httptest.NewTestServer(t, h)
+	srv.TLS = srvTLS
+	baseCtx := t.Context()
+	srv.Config.BaseContext = func(net.Listener) context.Context { return baseCtx }
+	tr := srv.Client().Transport.(*http.Transport)
+	// Override httptest's default InsecureSkipVerify with the real mTLS config.
+	tr.TLSClientConfig = cliTLS
+	return client.NewWithTransport(tr), "example.com"
+}
+
+func startTLSHandler(t *testing.T, h http.Handler) (*client.Client, string) {
+	t.Helper()
+	return startTLSHandlerWithTokens(t, h, clientTestToken, clientTestToken)
 }
 
 func newClientTestServer(t *testing.T) (*server.Server, *client.Client, string) {
@@ -46,6 +59,14 @@ func newClientTestServer(t *testing.T) (*server.Server, *client.Client, string) 
 	s.SetWaitTimeout(300 * time.Millisecond)
 	c, base := startTLSHandler(t, s.Handler())
 	return s, c, base
+}
+
+// advanceBubbleToCertValidity moves synctest's 2000-01-01 fake clock into
+// identity's certificate validity window (2026-2126).
+func advanceBubbleToCertValidity() {
+	if d := time.Until(time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC)); d > 0 {
+		time.Sleep(d)
+	}
 }
 
 func newTestClient(t *testing.T, token string) *client.Client {
@@ -79,8 +100,8 @@ func TestClientClaimForce(t *testing.T) {
 
 func assertStatus(t *testing.T, err error, wantCode int) {
 	t.Helper()
-	var se *client.StatusError
-	if !errors.As(err, &se) || se.Code != wantCode {
+	se, ok := errors.AsType[*client.StatusError](err)
+	if !ok || se.Code != wantCode {
 		t.Fatalf("got err=%v (StatusError=%+v), want HTTP %d", err, se, wantCode)
 	}
 	wantClientErr := wantCode >= http.StatusBadRequest && wantCode < http.StatusInternalServerError
@@ -100,58 +121,57 @@ func TestClientClaimNoLiveAgent(t *testing.T) {
 }
 
 func TestClientWaitWakesOnClaim(t *testing.T) {
-	s, c, base := newClientTestServer(t)
+	synctest.Test(t, func(t *testing.T) {
+		advanceBubbleToCertValidity()
+		s, c, base := newClientTestServer(t)
 
-	type waitResult struct {
-		woke bool
-		err  error
-	}
-	ctx := t.Context()
-	waitCh := make(chan waitResult, 1)
-	go func() {
-		woke, err := c.Wait(ctx, base, 0, "mac")
-		waitCh <- waitResult{woke, err}
-	}()
+		type waitResult struct {
+			woke bool
+			err  error
+		}
+		ctx := t.Context()
+		waitCh := make(chan waitResult, 1)
+		go func() {
+			woke, err := c.Wait(ctx, base, 0, "mac")
+			waitCh <- waitResult{woke, err}
+		}()
 
-	deadline := time.Now().Add(time.Second)
-	for s.WaiterCount("mac") == 0 {
-		if time.Now().After(deadline) {
+		synctest.Wait()
+		if s.WaiterCount("mac") == 0 {
 			t.Fatal("mac never registered as live")
 		}
-		time.Sleep(5 * time.Millisecond)
-	}
 
-	changed, err := c.Claim(t.Context(), base, "mac", false, false)
-	if err != nil {
-		t.Fatalf("claim: %v", err)
-	}
-	if !changed {
-		t.Fatal("expected changed=true")
-	}
+		changed, err := c.Claim(t.Context(), base, "mac", false, false)
+		if err != nil {
+			t.Fatalf("claim: %v", err)
+		}
+		if !changed {
+			t.Fatal("expected changed=true")
+		}
 
-	select {
-	case r := <-waitCh:
+		r := <-waitCh
 		if r.err != nil {
 			t.Fatalf("wait returned error: %v", r.err)
 		}
 		if !r.woke {
 			t.Fatal("expected woke=true")
 		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("wait did not return")
-	}
+	})
 }
 
 func TestClientWaitTimeout(t *testing.T) {
-	_, c, base := newClientTestServer(t)
+	synctest.Test(t, func(t *testing.T) {
+		advanceBubbleToCertValidity()
+		_, c, base := newClientTestServer(t)
 
-	woke, err := c.Wait(t.Context(), base, 0, "mac")
-	if err != nil {
-		t.Fatalf("wait: %v", err)
-	}
-	if woke {
-		t.Fatal("expected woke=false on server timeout")
-	}
+		woke, err := c.Wait(t.Context(), base, 0, "mac")
+		if err != nil {
+			t.Fatalf("wait: %v", err)
+		}
+		if woke {
+			t.Fatal("expected woke=false on server timeout")
+		}
+	})
 }
 
 func TestClientState(t *testing.T) {
@@ -170,10 +190,10 @@ func TestClientState(t *testing.T) {
 }
 
 func TestClientWrongSecret(t *testing.T) {
-	_, _, base := newClientTestServer(t)
+	s := server.NewServer(filepath.Join(t.TempDir(), "state.json"), clientTestToken)
 	// A client holding a different secret derives a different trust root and
 	// client certificate, so mutual TLS fails at the handshake.
-	c := newTestClient(t, "wrong-token")
+	c, base := startTLSHandlerWithTokens(t, s.Handler(), clientTestToken, "wrong-token")
 	ctx := t.Context()
 
 	for _, tc := range []struct {
@@ -302,14 +322,22 @@ func TestClientPathEscaping(t *testing.T) {
 }
 
 func TestClientIgnoresEnvProxy(t *testing.T) {
-	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	proxy := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		t.Errorf("request routed through proxy: %s %s", r.Method, r.URL)
 		w.WriteHeader(http.StatusBadGateway)
 	}))
-	defer proxy.Close()
+	proxy.Start()
 	t.Setenv("HTTPS_PROXY", proxy.URL)
 
-	_, _, base := newClientTestServer(t)
+	s := server.NewServer(filepath.Join(t.TempDir(), "state.json"), clientTestToken)
+	tlsCfg, err := identity.ServerTLSConfig(clientTestToken)
+	if err != nil {
+		t.Fatalf("ServerTLSConfig: %v", err)
+	}
+	srv := httptest.NewTestServer(t, s.Handler())
+	srv.TLS = tlsCfg
+	srv.StartTLS()
+	base := srv.Listener.Addr().String()
 	tr, err := client.NewTransport(clientTestToken)
 	if err != nil {
 		t.Fatalf("NewTransport: %v", err)

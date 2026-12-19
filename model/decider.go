@@ -900,7 +900,7 @@ func ownershipChangeJob(s *state.ServerState, argvs [][]string, activating bool)
 	j := &job{record: record{ownership: &ownership{owner: s.Owner, activation: s.Activation}}}
 	for _, argv := range argvs {
 		c := command(argv, activating, s.Activation)
-		j.commands = append(j.commands, &commandTask{taskHeader: taskHeader{name: flag + c.String()}, cmd: c})
+		j.commands = append(j.commands, &commandTask{name: flag + c.String(), cmd: c})
 	}
 	return j
 }
@@ -971,7 +971,7 @@ func giveAwayJob(ps []pendingAssignment) *job {
 		key := p.assignment.Key()
 		switch p.verdict {
 		case giveNow:
-			j.assignments = append(j.assignments, &assignmentTask{taskHeader: taskHeader{name: key.String()}, assignment: p.assignment})
+			j.assignments = append(j.assignments, &assignmentTask{name: key.String(), assignment: p.assignment})
 			j.record.seqs[key] = p.assignment.Seq
 		case alreadyArrived:
 			j.record.seqs[key] = p.assignment.Seq

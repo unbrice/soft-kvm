@@ -25,7 +25,7 @@ func TestStateRoundTrip(t *testing.T) {
 		Since:      time.Date(2026, 8, 14, 12, 0, 0, 0, time.UTC),
 		Activation: 4,
 		Assignments: []StoredAssignment{{
-			Assignment: Assignment{Kind: KindScreen, Name: "LG", Assignee: "mac", Prev: "linux", Seq: 7, Input: "F4:50=D1"},
+			Kind: KindScreen, Name: "LG", Assignee: "mac", Prev: "linux", Seq: 7, Input: "F4:50=D1",
 			Activation: 4,
 		}},
 	}

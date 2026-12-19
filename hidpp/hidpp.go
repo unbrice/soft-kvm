@@ -624,8 +624,7 @@ func (c *conn) ping20(ctx context.Context, report []byte, match func([]byte) ([]
 	_, err := withTimeout(ctx, probeTimeout, func(rctx context.Context) ([]byte, error) {
 		return c.exchange(rctx, report, match, nil)
 	})
-	var herr *Error
-	if err == nil || errors.As(err, &herr) {
+	if _, ok := errors.AsType[*Error](err); err == nil || ok {
 		return nil
 	}
 	return err
@@ -641,8 +640,7 @@ func (c *conn) probeReceiver(ctx context.Context, timeout time.Duration) error {
 	_, err := withTimeout(ctx, timeout, func(rctx context.Context) ([]byte, error) {
 		return c.readRegister(rctx, DeviceIndexDirect, regReceiverInfo, subPairingUnifying)
 	})
-	var herr *Error
-	if err == nil || errors.As(err, &herr) {
+	if _, ok := errors.AsType[*Error](err); err == nil || ok {
 		return nil
 	}
 	return err
@@ -1086,8 +1084,7 @@ func (c *conn) readPairingInfo(ctx context.Context, slot uint8) (data []byte, bo
 		if err == nil {
 			return d, i == 1, true, nil
 		}
-		var herr *Error
-		if errors.As(err, &herr) {
+		if _, ok := errors.AsType[*Error](err); ok {
 			answered = true
 			continue
 		}
@@ -1171,8 +1168,8 @@ func pairingName(bolt bool, data []byte) string {
 // answer (a HID++ error reply or a per-request timeout) rather than a
 // transport failure or caller cancellation.
 func isNoAnswer(err error) bool {
-	var herr *Error
-	return errors.Is(err, errLocalTimeout) || errors.As(err, &herr)
+	_, ok := errors.AsType[*Error](err)
+	return errors.Is(err, errLocalTimeout) || ok
 }
 
 // slotOnline reports whether the device in a receiver pairing slot is linked
