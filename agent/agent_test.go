@@ -1242,7 +1242,9 @@ func TestWatchRecovery(t *testing.T) {
 		defer func() {
 			cancel()
 			if !joined {
-				<-done
+				if err := <-done; err != nil && !errors.Is(err, context.Canceled) {
+					t.Errorf("watch cleanup: %v", err)
+				}
 			}
 		}()
 		for _, wantEpoch := range []int64{1, 0, 2, 0, 4, 0, 5} {

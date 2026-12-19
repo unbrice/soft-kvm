@@ -146,7 +146,7 @@ Enter it first:
 direnv allow            # or: nix develop ./nix/dev
 ```
 
-It carries go 1.26, gopls, golangci-lint, just, dprint, reuse, rcodesign, and —
+It carries go 1.27, gopls, golangci-lint, just, dprint, reuse, rcodesign, and —
 on Linux — ddcutil. The `go 1.25` in `go.mod` is the language floor, not the
 toolchain. Non-Nix systems need Go ≥ 1.25, just, dprint and reuse installed by
 hand (see `CONTRIBUTING.md`). `nix/dev/flake.nix` provides only the dev/CI

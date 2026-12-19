@@ -560,13 +560,16 @@ func (s *Server) Run(ctx context.Context, addr string) error {
 	case <-ctx.Done():
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		if err := srv.Shutdown(shutdownCtx); err != nil {
+		shutdownErr := srv.Shutdown(shutdownCtx)
+		if shutdownErr != nil {
 			_ = srv.Close()
-			<-errCh
-			return err
 		}
-		if err := <-errCh; err != nil && !errors.Is(err, http.ErrServerClosed) {
-			return err
+		serveErr := <-errCh
+		if shutdownErr != nil {
+			return shutdownErr
+		}
+		if serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
+			return serveErr
 		}
 		return nil
 	case err := <-errCh:
