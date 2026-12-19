@@ -20,7 +20,7 @@ work; §10 is the integration pass, run at the end.
 | Trigger hardware      | Cheap USB 3.0 sharing switch, UGREEN / ATEN class. Not bought                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
 | Coordination host     | Whichever host runs `soft-kvm serve`, found over mDNS — no host holds another's address (§5.1). The desktop by default; a Raspberry Pi on the LAN (the HA Pi; HA itself is **not** used) if a neutral one is wanted                                                                                                                                                                                                                                                                                                                               |
 | Policy                | Corp device: outbound-only networking, minimal/no installs, must hold **no powerful credentials**                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
-| Implementation        | One Go binary, `soft-kvm`, five subcommands (`serve` / `activate` / `connect` / `detect` / `service` — `detect` enumerates HID devices and probes the monitor to print the `connect` line). Same artifact everywhere; the host carrying the bit runs `serve` alongside its `connect`. `CGO_ENABLED=0`, Go ≥ 1.25, stdlib + `golang.org/x/sync` (errgroup supervision, §11.1) + `grandcat/zeroconf` (mDNS discovery, §5.1) + `telesma-app/hid` (USB attach events on both OSes, §6.1-6.2) + `ebitengine/purego` (macOS `IOAVService` DDC/CI, §5.6) |
+| Implementation        | One Go binary, `soft-kvm`, five subcommands (`serve` / `activate` / `connect` / `detect` / `service` — `detect` enumerates HID devices and probes the monitor to print the `connect` line). Same artifact everywhere; the host carrying the bit runs `serve` alongside its `connect`. `CGO_ENABLED=0`, Go ≥ 1.27, stdlib + `golang.org/x/sync` (errgroup supervision, §11.1) + `grandcat/zeroconf` (mDNS discovery, §5.1) + `telesma-app/hid` (USB attach events on both OSes, §6.1-6.2) + `ebitengine/purego` (macOS `IOAVService` DDC/CI, §5.6) |
 
 ## 2. Goals / non-goals
 
@@ -851,9 +851,9 @@ nothing.
   library sets `SO_REUSEADDR`/`SO_REUSEPORT` and coexists; where it does not,
   register through Avahi with a static `/etc/avahi/services/soft-kvm.service`
   and pass `--no-advertise`.
-- `net/http` with Go ≥ 1.24 `ServeMux` patterns (`POST /claim/{id}`) — method
-  and wildcard matching without a router dependency. The TLS identity comes from
-  `crypto/hkdf` (stdlib since Go 1.24), which is what sets the floor.
+- `net/http` `ServeMux` patterns (`POST /claim/{id}`) — method and wildcard
+  matching without a router dependency. The TLS identity comes from stdlib
+  `crypto/hkdf`; `go.mod` sets the Go ≥ 1.27 language floor.
 - `/wait` uses a **broadcast channel**: state holds a `chan struct{}` that is
   closed on every epoch change and replaced under the same lock. Waiters
   `select` on it, `time.After(50s)`, and `r.Context().Done()`. Not `sync.Cond`,
@@ -1282,7 +1282,7 @@ generation, while `results` and the worker are run-level. It contains no policy.
 - Module: `github.com/<user>/soft-kvm`; layout in §11.
 - Deps: stdlib, `golang.org/x/sync`, `github.com/grandcat/zeroconf` (which pulls
   `miekg/dns` and `golang.org/x/net`), `github.com/telesma-app/hid` (which pulls
-  `ebitengine/purego`, `golang.org/x/sys` and `golang.org/x/text`), and
+  `ebitengine/purego` and `golang.org/x/sys`), and
   `github.com/ebitengine/purego` directly on macOS for `CoreFoundation` and
   `IOKit` DDC/CI in `screen`. All pure Go — purego does FFI through `dlopen`,
   not cgo — so `CGO_ENABLED=0`, `-trimpath`, `-ldflags="-s -w"` still hold.

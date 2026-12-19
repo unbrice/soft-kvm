@@ -60,7 +60,7 @@ soft-kvm service install
 
 Add the root flake as an input and import `nixosModules.default` (Linux only:
 `x86_64-linux`, `aarch64-linux`). `nixpkgs` can be whichever channel or revision
-your system uses (as long as it provides Go ≥ 1.25); the module builds
+your system uses (as long as it provides Go ≥ 1.27); the module builds
 `soft-kvm` with the system's `pkgs`, and `inputs.nixpkgs.follows = "nixpkgs"`
 avoids evaluating a second copy of `nixpkgs`:
 
@@ -151,7 +151,7 @@ the agent in the background, create a LaunchAgent plist in
 
 ### `go install`
 
-With Go ≥ 1.25:
+With Go ≥ 1.27:
 
 ```sh
 go install github.com/unbrice/soft-kvm@latest

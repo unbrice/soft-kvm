@@ -125,7 +125,7 @@ commands that cross `sudo` or bake into a unit use an absolute path.
 
 ## Stack
 
-Go ≥ 1.25 (`go.mod` is the language floor), `CGO_ENABLED=0`, stdlib +
+Go ≥ 1.27 (`go.mod` is the language floor), `CGO_ENABLED=0`, stdlib +
 `golang.org/x/sync` (errgroup supervision) + `github.com/grandcat/zeroconf`
 (mDNS) + `github.com/telesma-app/hid` (purego FFI: HID attach events on both
 OSes) + `github.com/ebitengine/purego` (macOS `IOAVService` DDC/CI). No CLI
@@ -147,8 +147,8 @@ direnv allow            # or: nix develop ./nix/dev
 ```
 
 It carries go 1.27, gopls, golangci-lint, just, dprint, reuse, rcodesign, and —
-on Linux — ddcutil. The `go 1.25` in `go.mod` is the language floor, not the
-toolchain. Non-Nix systems need Go ≥ 1.25, just, dprint and reuse installed by
+on Linux — ddcutil. The `go 1.27` in `go.mod` is the language floor, not the
+toolchain. Non-Nix systems need Go ≥ 1.27, just, dprint and reuse installed by
 hand (see `CONTRIBUTING.md`). `nix/dev/flake.nix` provides only the dev/CI
 shells and formatter (`unstable.yml` and `stable.yml` run in
 `nix develop ./nix/dev#ci`: the same `nix/dev/flake.lock`, without gopls,
