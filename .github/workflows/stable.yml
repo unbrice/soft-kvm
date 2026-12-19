@@ -28,6 +28,7 @@ concurrency:
 jobs:
   stable:
     runs-on: ubuntu-latest
+    environment: release
     timeout-minutes: 60
     defaults:
       run:
@@ -35,7 +36,7 @@ jobs:
     env:
       GH_TOKEN: ${{ github.token }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 0
 
@@ -104,15 +105,42 @@ jobs:
           echo "tagged=${tagged:+true}" >> "$GITHUB_OUTPUT"
 
       - if: steps.plan.outputs.tag
-        uses: cachix/install-nix-action@v31
+        uses: cachix/install-nix-action@3dc140bfc76c49fbd4dd958429132e3746bcb086 # v31.11.5
       - if: steps.plan.outputs.tag
-        uses: nix-community/cache-nix-action@v6
+        uses: nix-community/cache-nix-action@135667ec418502fa5a3598af6fb9eb733888ce6a # v6.1.3
         with:
-          primary-key: nix-${{ runner.os }}-${{ hashFiles('nix/dev/flake.nix', 'nix/dev/flake.lock') }}
+          primary-key: nix-${{ runner.os }}-${{ hashFiles('flake.nix', 'flake.lock', 'nix/dev/flake.nix', 'nix/dev/flake.lock') }}
           restore-prefixes-first-match: nix-${{ runner.os }}-
 
       - if: steps.plan.outputs.tag
         run: just check
+
+      - name: Check macOS signing secrets
+        if: steps.plan.outputs.tag
+        shell: bash
+        env:
+          SOFTKVM_RELEASE_MACOS_SIGN_P12: ${{ secrets.SOFTKVM_RELEASE_MACOS_SIGN_P12 }}
+          SOFTKVM_RELEASE_MACOS_SIGN_PASSWORD: ${{ secrets.SOFTKVM_RELEASE_MACOS_SIGN_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [ "${GITHUB_REPOSITORY:-}" = "unbrice/soft-kvm" ]; then
+            missing=""
+            if [ -z "${SOFTKVM_RELEASE_MACOS_SIGN_P12:-}" ]; then
+              missing="SOFTKVM_RELEASE_MACOS_SIGN_P12"
+            fi
+            if [ -z "${SOFTKVM_RELEASE_MACOS_SIGN_PASSWORD:-}" ]; then
+              missing="${missing:+$missing, }SOFTKVM_RELEASE_MACOS_SIGN_PASSWORD"
+            fi
+            if [ -n "$missing" ]; then
+              echo "::error::Missing required macOS signing secret(s) for unbrice/soft-kvm release: $missing"
+              exit 1
+            fi
+          elif [ -z "${SOFTKVM_RELEASE_MACOS_SIGN_P12:-}" ]; then
+            echo "::warning::SOFTKVM_RELEASE_MACOS_SIGN_P12 unset; darwin binaries will be ad-hoc signed"
+          elif [ -z "${SOFTKVM_RELEASE_MACOS_SIGN_PASSWORD:-}" ]; then
+            echo "::error::SOFTKVM_RELEASE_MACOS_SIGN_P12 is set, but SOFTKVM_RELEASE_MACOS_SIGN_PASSWORD is unset or empty"
+            exit 1
+          fi
 
       # A tag pushed with GITHUB_TOKEN triggers no workflow, so this job builds.
       - if: steps.plan.outputs.tag && !steps.plan.outputs.tagged
@@ -126,4 +154,6 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ github.token }}
           GORELEASER_CURRENT_TAG: ${{ steps.plan.outputs.tag }}
+          SOFTKVM_RELEASE_MACOS_SIGN_P12: ${{ secrets.SOFTKVM_RELEASE_MACOS_SIGN_P12 }}
+          SOFTKVM_RELEASE_MACOS_SIGN_PASSWORD: ${{ secrets.SOFTKVM_RELEASE_MACOS_SIGN_PASSWORD }}
         run: goreleaser release --clean --release-notes "$RUNNER_TEMP/notes.md"

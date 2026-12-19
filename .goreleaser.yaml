@@ -25,6 +25,10 @@ builds:
       - -trimpath
     ldflags:
       - -s -w
+    hooks:
+      post:
+        - cmd: sh deploy/sign-darwin.sh "{{ .Os }}" "{{ .Path }}"
+          output: true
 
 archives:
   - formats:

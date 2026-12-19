@@ -46,6 +46,10 @@ ship rev="heads(::@ & ~empty())": check
         echo "Refusing to ship commit with empty description in trunk()..$target." >&2
         exit 1
     fi
+    if [ "$(uname -s)" = "Linux" ] && command -v nix >/dev/null 2>&1 && [ -f flake.nix ]; then
+        nix flake check
+        nix build --no-link .#default
+    fi
     jj bookmark set master -r "$target"
     jj git push --bookmark master
 

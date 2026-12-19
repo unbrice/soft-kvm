@@ -20,7 +20,7 @@ enforces what may authorise a switch), and the child-process conventions in
 ## How it works
 
 One binary, `soft-kvm` (module `github.com/unbrice/soft-kvm`), same artifact on
-every host, five subcommands:
+every host, six subcommands:
 
 - `serve [IP:]PORT` — the coordinator. Owns `owner/epoch` and one **assignment**
   per taken screen or device, serves `GET /state`, `POST /claim/{id}`,
@@ -62,10 +62,25 @@ every host, five subcommands:
   the canonical systemd units from `units/`, baking the raw argv into
   `ExecStart=`; the coordinator step copies the binary to
   `/usr/local/bin/soft-kvm` and writes `/etc/soft-kvm/env`, the agent step
-  writes `~/.config/soft-kvm/env` (both `0600`). On macOS it points at launchd.
+  writes `~/.config/soft-kvm/env` (both `0600`, embedding the resolved token
+  value from `SOFTKVM_TOKEN` or `SOFTKVM_TOKEN_FILE`). Packagers can build with
+  `-X main.managedBy=<packager>` (e.g. `nix` in `flake.nix`) to hide `service`
+  from `--help` and refuse `service install` — pointing Nix builds to
+  `nixosModules.default` and other packagers to their package manager
+  (`service
+  print` and `service uninstall` remain available if invoked
+  directly). On macOS it points at launchd.
+- `version` (also `--version`; no `-v`) — prints build version, commit, and
+  target `GOOS/GOARCH` from `runtime/debug.ReadBuildInfo()`, with an optional
+  `main.commit` override used only by Nix builds (`nix-<shortRev>`).
 
-`SOFTKVM_TOKEN` (env, never a flag) is required by `serve`, `activate` and
-`connect`; `detect` needs no token. The TLS identity and the mDNS `kh=`
+`SOFTKVM_TOKEN` or `SOFTKVM_TOKEN_FILE` (env, never a flag; setting both is
+refused) is required by `serve`, `activate`, `connect`, and `service install`;
+`detect` and `version` need no token. `SOFTKVM_TOKEN_FILE` performs a bounded
+read (4 KiB cap), trims trailing `\r\n`, and warns if world-accessible
+(`mode & 0o007 != 0`, checked via `f.Stat()` on the open handle so symlinks such
+as `sops-nix`/`agenix` `/run/secrets/*` work and NixOS `LoadCredential` POSIX
+ACL group bits do not false-positive). The TLS identity and the mDNS `kh=`
 fingerprint are deterministic, salt-free functions of the token.
 `SOFTKVM_SERVER` and `--server` override discovery.
 
@@ -131,12 +146,22 @@ Enter it first:
 direnv allow            # or: nix develop ./nix/dev
 ```
 
-It carries go 1.26, gopls, golangci-lint, just, dprint, reuse, and — on Linux —
-ddcutil. The `go 1.25` in `go.mod` is the language floor, not the toolchain.
-Non-Nix systems need Go ≥ 1.25, just, dprint and reuse installed by hand (see
-`CONTRIBUTING.md`). `unstable.yml` and `stable.yml` run in the `ci` shell
-(`nix develop ./nix/dev#ci`): the same `flake.lock`, without gopls, ddcutil or a
-C toolchain, with goreleaser.
+It carries go 1.26, gopls, golangci-lint, just, dprint, reuse, rcodesign, and —
+on Linux — ddcutil. The `go 1.25` in `go.mod` is the language floor, not the
+toolchain. Non-Nix systems need Go ≥ 1.25, just, dprint and reuse installed by
+hand (see `CONTRIBUTING.md`). `nix/dev/flake.nix` provides only the dev/CI
+shells and formatter (`unstable.yml` and `stable.yml` run in
+`nix develop ./nix/dev#ci`: the same `nix/dev/flake.lock`, without gopls,
+ddcutil or a C toolchain, with goreleaser and rcodesign).
+
+The root `flake.nix` is the installable Linux-only flake (`x86_64-linux`,
+`aarch64-linux`), exporting `packages`, `apps`, `nixosModules.default`, and
+`checks`. It builds with `buildGoModule` (`env.CGO_ENABLED = 0`) and passes
+`-X main.commit=${self.shortRev or "dirty"}` (because Nix strips `.git` from
+source trees) and `-X main.managedBy=nix` (hiding `service` from `--help` and
+refusing `service install` in favor of `nixosModules.default`) — GoReleaser
+still uses zero `-X` ldflags, and no Markdown file is ever compiled into any
+binary.
 
 ## Commands
 
@@ -193,8 +218,11 @@ jj. Read-only git (`log`, `diff`, `status`, `show`) and `gh` are fine.
 Workflow:
 
 - `jj new 'trunk()'`, hack, `jj describe -m "<type>: <summary>"`.
-- `just ship [rev]` — runs `check`, fetches and rebases onto `trunk()`, advances
-  `master` to `rev` (default: `@` if non-empty, else `@-`), and pushes `master`.
+- `just ship [rev]` — runs `check`, fetches and rebases onto `trunk()`, runs
+  `nix flake check` and `nix build --no-link .#default` on Linux when `nix` is
+  installed (catching a broken NixOS module or stale `vendorHash` before
+  pushing), advances `master` to `rev` (default: `@` if non-empty, else `@-`),
+  and pushes `master`.
 - `just sync` — fetches `origin` and rebases `@`'s stack onto `trunk()`.
 
 jj sharp edges:
@@ -212,16 +240,32 @@ jj sharp edges:
 Two workflows publish binaries:
 
 - `unstable.yml` triggers on a commit to master that changes a non-Markdown
-  file: it runs `just check`, builds with goreleaser and replaces the rolling
-  `unstable` pre-release and tag with the result.
+  file: it runs `just check`, `nix flake check`, and
+  `nix build --no-link .#default`, then builds with goreleaser and replaces the
+  rolling `unstable` pre-release and tag with the result.
 - `stable.yml` triggers on a commit to master that changes `CHANGELOG.md`: it
   reads the top `## vX.Y.Z` heading, tags that commit and builds the release
-  from the tag, so Go stamps the version into the binary (no `-X` ldflags). It
-  fails without tagging unless the commit differs from the `unstable` tag only
-  in Markdown files: the release binaries are rebuilt from the source of the
-  `unstable` build you tested, with the same `flake.lock`. Both workflows spell
-  out that Markdown set, `unstable.yml` as `paths-ignore` and `stable.yml` as
-  its diff guard; change them together.
+  from the tag, so Go stamps the version into the binary (GoReleaser uses zero
+  `-X` ldflags; only root `flake.nix` passes `-X main.commit` because Nix strips
+  `.git` and `-X main.managedBy=nix`, and no Markdown file is ever compiled into
+  any binary). It fails without tagging unless the commit differs from the
+  `unstable` tag only in Markdown files: the release binaries are rebuilt from
+  the source of the `unstable` build you tested, with the same
+  `nix/dev/flake.lock`. Both workflows spell out that Markdown set,
+  `unstable.yml` as `paths-ignore` and `stable.yml` as its diff guard; change
+  them together.
+- Both `unstable.yml` and `stable.yml` run in `environment: release` (so the
+  signing secrets stay scoped to `master`), pin their GitHub Actions to commit
+  SHAs (updated monthly via `.github/dependabot.yml`), and sign `darwin`
+  binaries via GoReleaser's post-build hook `sh deploy/sign-darwin.sh` using
+  `rcodesign` (from `nix/dev#ci`) offline (`--timestamp-url none`, identifier
+  `io.github.unbrice.soft-kvm`) when `SOFTKVM_RELEASE_MACOS_SIGN_P12` and
+  `SOFTKVM_RELEASE_MACOS_SIGN_PASSWORD` are set. On `unbrice/soft-kvm`,
+  `stable.yml` requires both secrets and fails before tagging if either is
+  missing; on forks and in `unstable.yml`, an unset
+  `SOFTKVM_RELEASE_MACOS_SIGN_P12` emits a workflow warning and continues ad-hoc
+  signed, while `SOFTKVM_RELEASE_MACOS_SIGN_P12` without
+  `SOFTKVM_RELEASE_MACOS_SIGN_PASSWORD` fails fast.
 - The release skill (`.agents/skills/release/SKILL.md`) writes the changelog
   section with you and ships it; nobody tags or edits a release by hand. Archive
   names carry no version, so
@@ -293,17 +337,25 @@ Two workflows publish binaries:
 
 ## Security
 
-- The shared secret comes from the `SOFTKVM_TOKEN` environment variable — never
-  a CLI flag, so it stays out of process lists and shell history.
+- The shared secret comes from `SOFTKVM_TOKEN` or `SOFTKVM_TOKEN_FILE` (setting
+  both is refused) — never a CLI flag, so it stays out of process lists and
+  shell history. `SOFTKVM_TOKEN_FILE` reads with a 4 KiB cap and warns if the
+  opened file is world-accessible (`mode & 0o007 != 0`, checked via `f.Stat()`
+  so symlinks resolve to the secret target and systemd `LoadCredential` POSIX
+  ACL group bits do not trigger false warnings).
 - Tokens under 16 chars are rejected, under 32 warn: the TLS identity and the
   mDNS `kh=` fingerprint are deterministic, salt-free HKDF derivations of the
   token (so both peers derive identical certs without a broadcast salt), meaning
   a weak token is one offline dictionary pass from compromise. Generate with
   `openssl rand -hex 32`.
-- The token rests in two `0600` env files, one per role: `/etc/soft-kvm/env`
-  (root-only, read by PID 1 for the coordinator unit) and
-  `~/.config/soft-kvm/env` (per-user, read by the user manager for the agent
-  unit). `service install` re-renders them from the embedded templates.
+- With `service install`, the resolved token value is written into two `0600`
+  env files, one per role: `/etc/soft-kvm/env` (root-only, read by PID 1 for the
+  coordinator unit) and `~/.config/soft-kvm/env` (per-user, read by the user
+  manager for the agent unit); `service install` re-renders them from the
+  embedded templates (rotating a source `SOFTKVM_TOKEN_FILE` later requires
+  re-running install or editing the env file). Under `nixosModules.default`,
+  `serve` passes `tokenFile` via systemd `LoadCredential` and `connect` reads a
+  user-readable `tokenFile` directly via `SOFTKVM_TOKEN_FILE`.
 - The `-A`/`-D` commands are argv slices — `connect` splits each flag's string
   with no expansion — never shell strings. `--notify-cmd` is the exception: its
   per-OS defaults carry shell quoting, so it runs as `sh -c <string>`.
