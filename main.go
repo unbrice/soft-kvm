@@ -177,32 +177,30 @@ func main() {
 func usage() { usageTo(os.Stderr, managedBy) }
 
 func usageTo(w io.Writer, managed string) {
-	serviceLine := "\n  service <install|print|uninstall> [serve|connect] [args]"
+	serviceLine := "\n  service    Install, print, or remove systemd units (Linux)"
 	if managed != "" {
 		serviceLine = ""
 	}
-	_, _ = fmt.Fprintf(w, `usage: %s <command> [args]
+	_, _ = fmt.Fprintf(w, `Usage: %s <command> [flags] [args]
 
-  serve [IP:]PORT [--state PATH] [--instance NAME] [--no-advertise]
-  activate ID [--server HOST:PORT] [--force]
-  connect --trigger NAME[,...] [--declare-screen DECL]... [--declare-hid DECL]...
-          [-A COMMAND]... [-D COMMAND]... [flags]
-  detect%s
-  version
+Display-Follows-Keyboard coordinator and host agent.
 
-Flags precede positional arguments. SOFTKVM_TOKEN or SOFTKVM_TOKEN_FILE (env)
-is required for serve, activate and connect; detect and version need no token.
-SOFTKVM_SERVER (HOST:PORT) overrides mDNS server discovery; SOFTKVM_LOG=debug
-turns on debug logs. connect's -A (--on-activation) and -D (--on-deactivation)
-commands run in parallel when this host becomes, or stops being, the owner;
-each is one quoted string, split into an argv with no shell expansion.
-"take-screen" and "take-hid" are built-in -A commands that connect runs
-in-process instead of exec'ing them, coalescing both into one take request so
-screen and peripheral assignments land together. They post this host's
---declare-screen and --declare-hid declarations so the other hosts move the
-monitor and the peripherals here. -D refuses them: only the owner takes.
-detect prints the connect line that fits this host.
-`, platform.ProgName, serviceLine)
+Commands:
+  detect     Probe monitors and HID devices; print a connect command
+  serve      Run the coordinator daemon
+  connect    Run the per-host agent
+  activate   Switch ownership to a host by hand%s
+  version    Print build version and exit
+
+Environment:
+  SOFTKVM_TOKEN       Shared secret (required for serve, activate, connect)
+  SOFTKVM_TOKEN_FILE  Path to a file containing the shared secret
+  SOFTKVM_SERVER      Coordinator HOST:PORT (overrides mDNS discovery)
+  SOFTKVM_LOG         Log level (debug, info, warn, error)
+
+Flags precede positional arguments.
+Run "%s <command> --help" for command flags and details.
+`, platform.ProgName, serviceLine, platform.ProgName)
 }
 
 const (
@@ -335,7 +333,7 @@ func newServeFlagSet() (*flag.FlagSet, *serveFlags, error) {
 	fs.StringVar(&v.instance, "instance", "", "mDNS instance name (default: hostname)")
 	fs.BoolVar(&v.noAdvertise, "no-advertise", false, "skip mDNS advertisement")
 	fs.Usage = func() {
-		_, _ = fmt.Fprintf(fs.Output(), "usage: %s serve [IP:]PORT [--state PATH] [--instance NAME] [--no-advertise]\n", platform.ProgName)
+		_, _ = fmt.Fprintf(fs.Output(), "Usage: %s serve [flags] [IP:]PORT\n\nRun the coordinator daemon (default port 14873).\n\nFlags:\n", platform.ProgName)
 		printFlags(fs, fs.Output())
 	}
 	return fs, v, nil
@@ -464,7 +462,7 @@ func activateCmd(ctx context.Context) error {
 	serverFlag := fs.String("server", "", "server address HOST:PORT")
 	force := fs.Bool("force", false, "claim even if the target has no live agent")
 	fs.Usage = func() {
-		_, _ = fmt.Fprintf(fs.Output(), "usage: %s activate ID [--server HOST:PORT] [--force]\n", platform.ProgName)
+		_, _ = fmt.Fprintf(fs.Output(), "Usage: %s activate [flags] ID\n\nSwitch ownership to a host by hand and re-post its takes.\n\nFlags:\n", platform.ProgName)
 		printFlags(fs, fs.Output())
 	}
 	if err := parseArgs(fs, os.Args[2:]); err != nil {
@@ -564,8 +562,16 @@ func newConnectFlagSet() (*flag.FlagSet, *connectFlags) {
 		fs.StringVar(&v.displayMatch, "display-match", "", "display name substring for the macOS guard (default: any external)")
 	}
 	fs.Usage = func() {
-		_, _ = fmt.Fprintf(fs.Output(), "usage: %s connect --trigger NAME[,...] [--declare-screen DECL]... [--declare-hid DECL]... [-A COMMAND]... [-D COMMAND]... [flags]\n", platform.ProgName)
+		_, _ = fmt.Fprintf(fs.Output(), "Usage: %s connect [flags]\n\nRun the per-host agent.\n\nFlags:\n", platform.ProgName)
 		printFlags(fs, fs.Output())
+		_, _ = fmt.Fprint(fs.Output(), `
+Built-in -A commands (run in-process, refused by -D):
+  take-screen  Switch declared monitors to this host's input
+  take-hid     Switch declared HID devices (with host=N) to this host
+
+Each -A/-D command is one quoted string split without shell expansion;
+multiple commands run in parallel.
+`)
 	}
 	return fs, v
 }
@@ -831,7 +837,7 @@ func splitCommand(s string) ([]string, error) {
 func detectCmd(ctx context.Context) error {
 	fs := flag.NewFlagSet("detect", flag.ContinueOnError)
 	fs.Usage = func() {
-		_, _ = fmt.Fprintf(fs.Output(), "usage: %s detect\n", platform.ProgName)
+		_, _ = fmt.Fprintf(fs.Output(), "Usage: %s detect\n\nProbe monitors and HID devices and print a ready connect command.\n", platform.ProgName)
 	}
 	if err := parseArgs(fs, os.Args[2:]); err != nil {
 		return err
@@ -851,7 +857,7 @@ func runVersion(args []string, out, errOut io.Writer) error {
 	fs := flag.NewFlagSet("version", flag.ContinueOnError)
 	fs.SetOutput(errOut)
 	fs.Usage = func() {
-		_, _ = fmt.Fprintf(fs.Output(), "usage: %s version\n", platform.ProgName)
+		_, _ = fmt.Fprintf(fs.Output(), "Usage: %s version\n\nPrint build version, commit, and target platform.\n", platform.ProgName)
 	}
 	if err := parseArgs(fs, args); err != nil {
 		return err

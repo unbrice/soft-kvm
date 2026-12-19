@@ -373,12 +373,12 @@ func TestUsageTo(t *testing.T) {
 	usageTo(&buf, "")
 	unmanaged := buf.String()
 	for _, want := range []string{
+		"  detect ",
 		"  serve ",
-		"  activate ",
 		"  connect ",
-		"  detect\n",
-		"  service <install|print|uninstall> [serve|connect] [args]\n",
-		"  version\n",
+		"  activate ",
+		"  service ",
+		"  version ",
 	} {
 		if !strings.Contains(unmanaged, want) {
 			t.Errorf("unmanaged usage omitted %q:\n%s", want, unmanaged)
@@ -389,13 +389,13 @@ func TestUsageTo(t *testing.T) {
 		buf.Reset()
 		usageTo(&buf, managed)
 		out := buf.String()
-		if strings.Contains(out, "service") {
+		if strings.Contains(out, "\n  service ") {
 			t.Errorf("managedBy=%q usage should omit service subcommand:\n%s", managed, out)
 		}
-		if !strings.Contains(out, "  detect\n  version\n") {
-			t.Errorf("managedBy=%q usage left unexpected formatting between detect and version:\n%s", managed, out)
+		if strings.Contains(out, "\n\n  version ") {
+			t.Errorf("managedBy=%q usage left blank line before version:\n%s", managed, out)
 		}
-		for _, want := range []string{"  serve ", "  activate ", "  connect "} {
+		for _, want := range []string{"  detect ", "  serve ", "  connect ", "  activate ", "  version "} {
 			if !strings.Contains(out, want) {
 				t.Errorf("managedBy=%q usage omitted %q:\n%s", managed, want, out)
 			}

@@ -119,12 +119,15 @@ func (e serviceEnv) verifyUnit(ctx context.Context, scope []string, unit string)
 
 func serviceCmd(ctx context.Context, args []string) error {
 	if len(args) == 0 {
-		serviceUsage()
+		serviceUsageTo(os.Stderr)
 		return errUsage
 	}
 	env := defaultServiceEnv()
 	op, rest := args[0], args[1:]
 	switch op {
+	case "help", "-h", "--help":
+		serviceUsageTo(os.Stdout)
+		return errHelp
 	case "install":
 		return env.install(ctx, rest)
 	case "print":
@@ -132,17 +135,22 @@ func serviceCmd(ctx context.Context, args []string) error {
 	case "uninstall":
 		return env.uninstall(ctx, rest)
 	default:
-		serviceUsage()
+		serviceUsageTo(os.Stderr)
 		return errUsage
 	}
 }
 
-func serviceUsage() {
-	fmt.Fprintf(os.Stderr, `usage: %s service <install|print|uninstall> [serve|connect] [args]
+func serviceUsage() { serviceUsageTo(os.Stderr) }
 
-  install [serve|connect] [args]   install and enable the service (without serve|connect: guidance)
-  print [serve|connect] [args]     render the unit to stdout for review (no euid/token checks)
-  uninstall [serve|connect]        disable and remove the unit (env files and the binary stay)
+func serviceUsageTo(w io.Writer) {
+	_, _ = fmt.Fprintf(w, `Usage: %s service <command> [serve|connect] [args]
+
+Manage systemd units for soft-kvm (Linux).
+
+Commands:
+  install [serve|connect] [args]  Install and enable unit (no role: setup guide)
+  print [serve|connect] [args]    Render unit to stdout (no root/token checks)
+  uninstall [serve|connect]       Disable and remove unit (keeps env & binary)
 `, platform.ProgName)
 }
 
