@@ -7,6 +7,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"os"
@@ -164,20 +165,60 @@ func TestSystemdAnalyzeVerify(t *testing.T) {
 	})
 }
 
+func TestCheckInstallManaged(t *testing.T) {
+	if err := checkInstallManaged(""); err != nil {
+		t.Fatalf("empty managedBy: got %v, want nil", err)
+	}
+	if err := checkInstallManaged("nix"); err == nil || !strings.Contains(err.Error(), "nixosModules.default") {
+		t.Fatalf("nix: got %v, want nixosModules.default refusal", err)
+	}
+	if err := checkInstallManaged("apt"); err == nil || !strings.Contains(err.Error(), "apt") || !strings.Contains(err.Error(), "package manager") {
+		t.Fatalf("apt: got %v, want generic package manager refusal mentioning apt", err)
+	}
+}
+
 func TestValidateServeInstall(t *testing.T) {
-	if err := validateServeInstall(1000, testToken, []string{"14873"}); err == nil || !strings.Contains(err.Error(), "root") {
-		t.Fatalf("non-zero euid: got %v, want root refusal", err)
+	for _, tc := range []struct {
+		managed string
+		want    string
+	}{
+		{"nix", "nixosModules.default"},
+		{"apt", "package manager"},
+	} {
+		for _, euid := range []int{0, 1000} {
+			_, err := validateServeInstall(euid, tc.managed, "", "/nonexistent/token", []string{"14873"})
+			if err == nil || !strings.Contains(err.Error(), tc.want) || errors.Is(err, errToken) {
+				t.Fatalf("managed=%q (euid=%d): got %v, want %q refusal before euid/token check", tc.managed, euid, err, tc.want)
+			}
+		}
+	}
+
+	// Non-root euid is checked before opening SOFTKVM_TOKEN_FILE.
+	if _, err := validateServeInstall(1000, "", "", "/nonexistent/token", []string{"14873"}); err == nil || !strings.Contains(err.Error(), "root") || errors.Is(err, errToken) {
+		t.Fatalf("non-zero euid: got %v, want root refusal before token check", err)
 	}
 	for _, token := range []string{"", "short"} {
-		if err := validateServeInstall(0, token, []string{"14873"}); !errors.Is(err, errToken) {
+		if _, err := validateServeInstall(0, "", token, "", []string{"14873"}); !errors.Is(err, errToken) {
 			t.Fatalf("token %q: got %v, want errToken", token, err)
 		}
 	}
-	if err := validateServeInstall(0, testToken, []string{"14873"}); err != nil {
-		t.Fatalf("valid serve install: got %v, want nil", err)
+	if tok, err := validateServeInstall(0, "", testToken, "", []string{"14873"}); err != nil || tok != testToken {
+		t.Fatalf("valid serve install: got %q, %v; want %q, nil", tok, err, testToken)
 	}
+
+	tokenFile := filepath.Join(t.TempDir(), "token")
+	if err := os.WriteFile(tokenFile, []byte(testToken+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if tok, err := validateServeInstall(0, "", "", tokenFile, []string{"14873"}); err != nil || tok != testToken {
+		t.Fatalf("valid serve install with token file: got %q, %v; want %q, nil", tok, err, testToken)
+	}
+	if _, err := validateServeInstall(0, "", testToken, tokenFile, []string{"14873"}); !errors.Is(err, errToken) || errors.Is(err, errTokenMissing) {
+		t.Fatalf("both token and tokenFile: got %v, want non-missing errToken", err)
+	}
+
 	for _, args := range [][]string{{"notaport"}, {"99999"}, {"--instance", "bad\nline"}} {
-		if err := validateServeInstall(0, testToken, args); err == nil {
+		if _, err := validateServeInstall(0, "", testToken, "", args); err == nil {
 			t.Errorf("args %q: got nil, want error", args)
 		}
 	}
@@ -188,16 +229,39 @@ func TestValidateConnectInstall(t *testing.T) {
 	withBase := func(extra ...string) []string { return append(slices.Clone(base), extra...) }
 	const screenDecl = `"LG HDR WQHD" dp1 lg`
 
-	if err := validateConnectInstall(0, testToken, base); err == nil || !strings.Contains(err.Error(), "regular user") {
-		t.Fatalf("euid 0: got %v, want regular-user refusal", err)
+	for _, tc := range []struct {
+		managed string
+		want    string
+	}{
+		{"nix", "nixosModules.default"},
+		{"distro", "package manager"},
+	} {
+		for _, euid := range []int{0, 1000} {
+			if _, err := validateConnectInstall(euid, tc.managed, "", "/nonexistent/token", base); err == nil || !strings.Contains(err.Error(), tc.want) || errors.Is(err, errToken) {
+				t.Fatalf("managed=%q (euid=%d): got %v, want %q refusal before euid/token check", tc.managed, euid, err, tc.want)
+			}
+		}
 	}
-	if err := validateConnectInstall(1000, "", base); !errors.Is(err, errToken) {
+
+	// Root euid is checked before opening SOFTKVM_TOKEN_FILE.
+	if _, err := validateConnectInstall(0, "", "", "/nonexistent/token", base); err == nil || !strings.Contains(err.Error(), "regular user") || errors.Is(err, errToken) {
+		t.Fatalf("euid 0: got %v, want regular-user refusal before token check", err)
+	}
+	if _, err := validateConnectInstall(1000, "", "", "", base); !errors.Is(err, errToken) {
 		t.Fatalf("empty token: got %v, want errToken", err)
+	}
+
+	tokenFile := filepath.Join(t.TempDir(), "token")
+	if err := os.WriteFile(tokenFile, []byte(testToken+"\r\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if tok, err := validateConnectInstall(1000, "", "", tokenFile, base); err != nil || tok != testToken {
+		t.Fatalf("valid connect install with token file: got %q, %v; want %q, nil", tok, err, testToken)
 	}
 
 	// Missing --trigger must fail even if "--trigger" appears inside a command string.
 	for _, args := range [][]string{nil, {"-D", "somecmd --trigger foo"}} {
-		if err := validateConnectInstall(1000, testToken, args); err == nil || !strings.Contains(err.Error(), "--trigger") {
+		if _, err := validateConnectInstall(1000, "", testToken, "", args); err == nil || !strings.Contains(err.Error(), "--trigger") {
 			t.Errorf("args %q: got %v, want --trigger refusal", args, err)
 		}
 	}
@@ -209,7 +273,7 @@ func TestValidateConnectInstall(t *testing.T) {
 		withBase("--declare-screen", screenDecl, "--declare-hid", "mouse 046d:c548:2 host=1", "-A", "take-screen", "-A", "take-hid"),
 	}
 	for _, args := range ok {
-		if err := validateConnectInstall(1000, testToken, args); err != nil {
+		if _, err := validateConnectInstall(1000, "", testToken, "", args); err != nil {
 			t.Errorf("valid args %q: got %v, want nil", args, err)
 		}
 	}
@@ -222,11 +286,11 @@ func TestValidateConnectInstall(t *testing.T) {
 		withBase("-D", "notify-send\nevil"),
 	}
 	for _, args := range bad {
-		if err := validateConnectInstall(1000, testToken, args); err == nil {
+		if _, err := validateConnectInstall(1000, "", testToken, "", args); err == nil {
 			t.Errorf("invalid args %q: got nil, want error", args)
 		}
 	}
-	if err := validateConnectInstall(1000, testToken, withBase("--", "take-screen")); err == nil || !strings.Contains(err.Error(), "-A/--on-activation") {
+	if _, err := validateConnectInstall(1000, "", testToken, "", withBase("--", "take-screen")); err == nil || !strings.Contains(err.Error(), "-A/--on-activation") {
 		t.Fatalf("trailing command: got %v, want refusal pointing to -A/--on-activation", err)
 	}
 }
@@ -438,6 +502,7 @@ func TestServiceInstallAndUninstall(t *testing.T) {
 	t.Run("installServe creates dirs and tightens env mode to 0600", func(t *testing.T) {
 		env, _, _ := setup(t, 0)
 		t.Setenv("SOFTKVM_TOKEN", testToken)
+		t.Setenv("SOFTKVM_TOKEN_FILE", "")
 		envDir := env.path(serveEnvDir)
 		serveEnv := filepath.Join(envDir, "env")
 		must(t, os.MkdirAll(envDir, 0o755))
@@ -453,9 +518,143 @@ func TestServiceInstallAndUninstall(t *testing.T) {
 		}
 	})
 
+	t.Run("installServe and installConnect embed resolved SOFTKVM_TOKEN_FILE value", func(t *testing.T) {
+		tokenFile := filepath.Join(t.TempDir(), "token")
+		must(t, os.WriteFile(tokenFile, []byte(testToken+"\n"), 0o600))
+		t.Setenv("SOFTKVM_TOKEN", "")
+		t.Setenv("SOFTKVM_TOKEN_FILE", tokenFile)
+
+		serveEnv, _, _ := setup(t, 0)
+		must(t, serveEnv.installServe(t.Context(), []string{"14873"}))
+		serveBytes, err := os.ReadFile(serveEnv.path(filepath.Join(serveEnvDir, "env")))
+		must(t, err)
+		if !strings.Contains(string(serveBytes), "SOFTKVM_TOKEN="+testToken) {
+			t.Errorf("serve env did not embed resolved token:\n%s", serveBytes)
+		}
+
+		home := t.TempDir()
+		t.Setenv("HOME", home)
+		userEnv, _, _ := setup(t, 1000)
+		must(t, userEnv.installConnect(t.Context(), connectArgs))
+		connectBytes, err := os.ReadFile(filepath.Join(home, connectEnvDir, "env"))
+		must(t, err)
+		if !strings.Contains(string(connectBytes), "SOFTKVM_TOKEN="+testToken) {
+			t.Errorf("connect env did not embed resolved token:\n%s", connectBytes)
+		}
+	})
+
+	t.Run("installServe gates sudo hint on missing token only", func(t *testing.T) {
+		env, calls, _ := setup(t, 0)
+
+		// Neither set: emit missing-token message and sudo --preserve-env hint.
+		t.Setenv("SOFTKVM_TOKEN", "")
+		t.Setenv("SOFTKVM_TOKEN_FILE", "")
+		err := env.installServe(t.Context(), []string{"14873"})
+		if !errors.Is(err, errToken) || !errors.Is(err, errTokenMissing) ||
+			!strings.Contains(err.Error(), "SOFTKVM_TOKEN or SOFTKVM_TOKEN_FILE is required") ||
+			!strings.Contains(err.Error(), "sudo --preserve-env=SOFTKVM_TOKEN") {
+			t.Fatalf("missing token: got %v, want errToken/errTokenMissing with sudo hint", err)
+		}
+
+		// Both set: no misleading sudo hint or "is required" prefix.
+		tokenFile := filepath.Join(t.TempDir(), "token")
+		must(t, os.WriteFile(tokenFile, []byte(testToken), 0o600))
+		t.Setenv("SOFTKVM_TOKEN", testToken)
+		t.Setenv("SOFTKVM_TOKEN_FILE", tokenFile)
+		err = env.installServe(t.Context(), []string{"14873"})
+		if !errors.Is(err, errToken) || errors.Is(err, errTokenMissing) ||
+			strings.Contains(err.Error(), "sudo --preserve-env") || strings.Contains(err.Error(), "is required") {
+			t.Fatalf("both set: got %v, want clean errToken without sudo hint", err)
+		}
+
+		// Unreadable/missing file: no misleading sudo hint or "is required" prefix.
+		t.Setenv("SOFTKVM_TOKEN", "")
+		t.Setenv("SOFTKVM_TOKEN_FILE", filepath.Join(t.TempDir(), "missing"))
+		err = env.installServe(t.Context(), []string{"14873"})
+		if !errors.Is(err, errToken) || errors.Is(err, errTokenMissing) ||
+			strings.Contains(err.Error(), "sudo --preserve-env") || strings.Contains(err.Error(), "is required") {
+			t.Fatalf("missing file: got %v, want clean errToken without sudo hint", err)
+		}
+
+		// Short token: no misleading sudo hint or "is required" prefix.
+		t.Setenv("SOFTKVM_TOKEN", "short")
+		t.Setenv("SOFTKVM_TOKEN_FILE", "")
+		err = env.installServe(t.Context(), []string{"14873"})
+		if !errors.Is(err, errToken) || errors.Is(err, errTokenMissing) ||
+			strings.Contains(err.Error(), "sudo --preserve-env") || strings.Contains(err.Error(), "is required") {
+			t.Fatalf("short token: got %v, want clean errToken without sudo hint", err)
+		}
+		if len(*calls) != 0 {
+			t.Fatalf("unexpected systemctl calls on failed installs: %v", *calls)
+		}
+	})
+
+	t.Run("service install refuses packager-managed binaries across all forms", func(t *testing.T) {
+		t.Setenv("SOFTKVM_TOKEN", testToken)
+		t.Setenv("SOFTKVM_TOKEN_FILE", "")
+		if got := defaultServiceEnv().managedBy; got != managedBy {
+			t.Fatalf("defaultServiceEnv().managedBy = %q, want %q", got, managedBy)
+		}
+
+		cases := []struct {
+			name string
+			euid int
+			args []string
+		}{
+			{"bare install", 1000, nil},
+			{"filled install without args", 1000, []string{"--"}},
+			{"filled install with connect args", 1000, append([]string{"--"}, connectArgs...)},
+			{"install serve", 0, []string{"serve", "14873"}},
+			{"install connect", 1000, append([]string{"connect"}, connectArgs...)},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				env, calls, _ := setup(t, tc.euid)
+				env.managedBy = "nix"
+				if err := env.install(t.Context(), tc.args); err == nil || !strings.Contains(err.Error(), "nixosModules.default") {
+					t.Fatalf("install(%q) = %v, want error containing nixosModules.default", tc.args, err)
+				}
+				if len(*calls) != 0 {
+					t.Fatalf("unexpected systemctl calls: %v", *calls)
+				}
+			})
+		}
+
+		// service uninstall remains unaffected for managed binaries.
+		uninstallServeEnv, uninstallServeCalls, _ := setup(t, 0)
+		uninstallServeEnv.managedBy = "nix"
+		must(t, uninstallServeEnv.uninstall(t.Context(), []string{"serve"}))
+		if len(*uninstallServeCalls) != 2 {
+			t.Fatalf("uninstall serve systemctl calls = %v, want disable and daemon-reload", *uninstallServeCalls)
+		}
+
+		t.Setenv("HOME", t.TempDir())
+		uninstallConnectEnv, uninstallConnectCalls, _ := setup(t, 1000)
+		uninstallConnectEnv.managedBy = "nix"
+		must(t, uninstallConnectEnv.uninstall(t.Context(), []string{"connect"}))
+		if len(*uninstallConnectCalls) != 2 {
+			t.Fatalf("uninstall connect systemctl calls = %v, want disable and daemon-reload", *uninstallConnectCalls)
+		}
+
+		// service print remains unaffected for managed binaries.
+		var buf bytes.Buffer
+		printEnv := newTestServiceEnv(t)
+		printEnv.managedBy = "nix"
+		must(t, printEnv.print(&buf, []string{"serve", "14873"}))
+		if !strings.Contains(buf.String(), "ExecStart="+serveBinPath+" serve 14873") {
+			t.Fatalf("print serve output unexpected:\n%s", buf.String())
+		}
+		buf.Reset()
+		must(t, printEnv.print(&buf, append([]string{"connect"}, connectArgs...)))
+		if !strings.Contains(buf.String(), "ExecStart=") || !strings.Contains(buf.String(), "connect --trigger kbd") {
+			t.Fatalf("print connect output unexpected:\n%s", buf.String())
+		}
+	})
+
 	t.Run("installConnect checks euid before token and writes 0600 env", func(t *testing.T) {
 		rootEnv, _, _ := setup(t, 0)
 		t.Setenv("SOFTKVM_TOKEN", "")
+		t.Setenv("SOFTKVM_TOKEN_FILE", filepath.Join(t.TempDir(), "missing"))
 		if err := rootEnv.installConnect(t.Context(), connectArgs); err == nil || errors.Is(err, errToken) {
 			t.Fatalf("root installConnect = %v, want root refusal before token check", err)
 		}
@@ -464,6 +663,7 @@ func TestServiceInstallAndUninstall(t *testing.T) {
 		home := t.TempDir()
 		t.Setenv("HOME", home)
 		t.Setenv("SOFTKVM_TOKEN", testToken)
+		t.Setenv("SOFTKVM_TOKEN_FILE", "")
 		must(t, userEnv.installConnect(t.Context(), connectArgs))
 		assertMode(t, filepath.Join(home, connectEnvDir, "env"), 0o600)
 		assertMode(t, filepath.Join(home, connectUnitPath), 0o644)
@@ -497,6 +697,7 @@ func TestServiceInstallAndUninstall(t *testing.T) {
 		home := t.TempDir()
 		t.Setenv("HOME", home)
 		t.Setenv("SOFTKVM_TOKEN", testToken)
+		t.Setenv("SOFTKVM_TOKEN_FILE", "")
 
 		userEnv, _, _ := setup(t, 1000)
 		must(t, userEnv.installConnect(t.Context(), connectArgs))

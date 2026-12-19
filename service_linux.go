@@ -53,6 +53,7 @@ const (
 // systemctl instead of touching host paths or leaking state across tests.
 type serviceEnv struct {
 	root         string
+	managedBy    string
 	unitSettle   time.Duration
 	getEuid      func() int
 	runSystemctl func(ctx context.Context, args ...string) (string, error)
@@ -61,6 +62,7 @@ type serviceEnv struct {
 
 func defaultServiceEnv() serviceEnv {
 	return serviceEnv{
+		managedBy:    managedBy,
 		unitSettle:   unitSettle,
 		getEuid:      os.Geteuid,
 		runSystemctl: execSystemctl,
@@ -126,7 +128,7 @@ func serviceCmd(ctx context.Context, args []string) error {
 	case "install":
 		return env.install(ctx, rest)
 	case "print":
-		return servicePrint(rest)
+		return env.print(os.Stdout, rest)
 	case "uninstall":
 		return env.uninstall(ctx, rest)
 	default:
@@ -155,6 +157,20 @@ func selfExecutable() (string, error) {
 		return "", fmt.Errorf("cannot resolve the running binary's path: %w", err)
 	}
 	return p, nil
+}
+
+// checkInstallManaged refuses service install when the binary was built with
+// -X main.managedBy=<packager> so Nix and distro packages manage services
+// through their package manager instead of writing unmanaged units.
+func checkInstallManaged(managed string) error {
+	switch managed {
+	case "":
+		return nil
+	case "nix":
+		return errors.New("service install is disabled in this nix package; configure services.soft-kvm via nixosModules.default instead")
+	default:
+		return fmt.Errorf("service install is disabled in this %s package; manage the service through your package manager instead", managed)
+	}
 }
 
 // quoteSystemdArg quotes one raw argument for a unit's ExecStart line:
@@ -254,35 +270,58 @@ func validateConnectArgs(args []string) error {
 	return err
 }
 
-// validateServeInstall is pure — everything it reads is a parameter — so
-// the tests exercise it as any user, with no environment.
-func validateServeInstall(euid int, token string, args []string) error {
+// validateServeInstall checks prerequisites and resolves the token without
+// reading process environment, so tests exercise it as any user. It checks
+// packager management and euid before reading tokenFile so a packaged build or
+// non-root caller never hits a misleading permission error on a root-owned
+// secret. Returns the resolved token value.
+func validateServeInstall(euid int, managed, token, tokenFile string, args []string) (string, error) {
+	if err := checkInstallManaged(managed); err != nil {
+		return "", err
+	}
 	if euid != 0 {
-		return fmt.Errorf("service install serve must run as root: it writes %s, %s/env and %s", serveBinPath, serveEnvDir, serveUnitPath)
+		return "", fmt.Errorf("service install serve must run as root: it writes %s, %s/env and %s", serveBinPath, serveEnvDir, serveUnitPath)
 	}
-	if _, err := checkToken(token); err != nil {
-		return err
+	resolved, err := resolveToken(token, tokenFile)
+	if err != nil {
+		return "", err
 	}
-	return validateServeArgs(args)
+	if err := validateServeArgs(args); err != nil {
+		return "", err
+	}
+	return resolved, nil
 }
 
-// validateConnectInstall is pure — see validateServeInstall.
-func validateConnectInstall(euid int, token string, args []string) error {
+// validateConnectInstall checks prerequisites and resolves the token — see
+// validateServeInstall.
+func validateConnectInstall(euid int, managed, token, tokenFile string, args []string) (string, error) {
+	if err := checkInstallManaged(managed); err != nil {
+		return "", err
+	}
 	if euid == 0 {
-		return errors.New("service install connect must run as your regular user, not root: it writes a user unit and ~/.config/soft-kvm/env")
+		return "", errors.New("service install connect must run as your regular user, not root: it writes a user unit and ~/.config/soft-kvm/env")
 	}
-	if _, err := checkToken(token); err != nil {
-		return err
+	resolved, err := resolveToken(token, tokenFile)
+	if err != nil {
+		return "", err
 	}
-	return validateConnectArgs(args)
+	if err := validateConnectArgs(args); err != nil {
+		return "", err
+	}
+	return resolved, nil
 }
 
 // install runs `soft-kvm service install [serve|connect|--] [args]`.
-// Without serve or connect, it renders the install walkthrough — with
-// placeholders when given no arguments, or with the validated connect flags
-// filled in after `--`. All validation happens before any write or systemctl
-// call.
+// Packager-managed builds (non-empty managedBy) are refused up front so users
+// are pointed at nixosModules.default or their package manager instead of
+// unmanaged unit installation. Without serve or connect, it renders the
+// install walkthrough — with placeholders when given no arguments, or with the
+// validated connect flags filled in after `--`. All validation happens before
+// any write or systemctl call.
 func (e serviceEnv) install(ctx context.Context, args []string) error {
+	if err := checkInstallManaged(e.managedBy); err != nil {
+		return err
+	}
 	if len(args) == 0 {
 		return printInstallGuidance(nil)
 	}
@@ -411,23 +450,30 @@ func printInstallGuidance(connectArgs []string) error {
 	return nil
 }
 
+// installServe installs the coordinator binary, 0600 env file, and system unit.
+// When the token came from SOFTKVM_TOKEN_FILE, its resolved value is embedded
+// into /etc/soft-kvm/env (preserving DynamicUser=yes and ProtectHome=yes), so
+// rotating the source file later requires re-running install or editing the
+// env file.
 func (e serviceEnv) installServe(ctx context.Context, rawArgs []string) error {
-	token := os.Getenv("SOFTKVM_TOKEN")
-	if err := validateServeInstall(e.getEuid(), token, rawArgs); err != nil {
-		if !errors.Is(err, errToken) {
+	tokenFile := os.Getenv("SOFTKVM_TOKEN_FILE")
+	token, err := validateServeInstall(e.getEuid(), e.managedBy, os.Getenv("SOFTKVM_TOKEN"), tokenFile, rawArgs)
+	if err != nil {
+		if !errors.Is(err, errTokenMissing) {
 			return err
 		}
 		self, selfErr := selfExecutable()
 		if selfErr != nil {
 			return err
 		}
-		return fmt.Errorf("%w\nhint: run `sudo --preserve-env=SOFTKVM_TOKEN %s service install serve ...` so the token reaches the install", err, quoteShellArg(self))
+		return fmt.Errorf("%w\nhint: run `sudo --preserve-env=SOFTKVM_TOKEN %s service install serve ...` (or `SOFTKVM_TOKEN_FILE`) so the token reaches the install", err, quoteShellArg(self))
 	}
 
 	self, err := selfExecutable()
 	if err != nil {
 		return err
 	}
+
 	unitTpl, err := serviceFiles.ReadFile("units/soft-kvm-serve.service")
 	if err != nil {
 		return err
@@ -456,6 +502,9 @@ func (e serviceEnv) installServe(ctx context.Context, rawArgs []string) error {
 		return err
 	}
 	slog.Info("wrote env file", "path", envPath, "mode", "0600", "note", "re-running install re-renders it from the template and discards hand edits (e.g. SOFTKVM_LOG)")
+	if tokenFile != "" {
+		slog.Info("copied token value from SOFTKVM_TOKEN_FILE into env file; rotating the source file later requires re-running install or editing the env file", "source", tokenFile, "path", envPath)
+	}
 
 	if err := writeAtomic(e.path(serveUnitPath), strings.NewReader(unit), 0o644); err != nil {
 		return err
@@ -470,9 +519,14 @@ func (e serviceEnv) installServe(ctx context.Context, rawArgs []string) error {
 	return e.verifyUnit(ctx, nil, "soft-kvm-serve")
 }
 
+// installConnect installs the agent 0600 env file and user unit. When the
+// token came from SOFTKVM_TOKEN_FILE, its resolved value is embedded into
+// ~/.config/soft-kvm/env, so rotating the source file later requires
+// re-running install or editing the env file.
 func (e serviceEnv) installConnect(ctx context.Context, rawArgs []string) error {
-	token := os.Getenv("SOFTKVM_TOKEN")
-	if err := validateConnectInstall(e.getEuid(), token, rawArgs); err != nil {
+	tokenFile := os.Getenv("SOFTKVM_TOKEN_FILE")
+	token, err := validateConnectInstall(e.getEuid(), e.managedBy, os.Getenv("SOFTKVM_TOKEN"), tokenFile, rawArgs)
+	if err != nil {
 		return err
 	}
 
@@ -502,6 +556,9 @@ func (e serviceEnv) installConnect(ctx context.Context, rawArgs []string) error 
 		return err
 	}
 	slog.Info("wrote env file", "path", envPath, "mode", "0600")
+	if tokenFile != "" {
+		slog.Info("copied token value from SOFTKVM_TOKEN_FILE into env file; rotating the source file later requires re-running install or editing the env file", "source", tokenFile, "path", envPath)
+	}
 
 	unitPath := filepath.Join(home, connectUnitPath)
 	if err := writeAtomic(unitPath, strings.NewReader(unit), 0o644); err != nil {
@@ -522,10 +579,10 @@ func (e serviceEnv) installConnect(ctx context.Context, rawArgs []string) error 
 	return nil
 }
 
-// servicePrint renders the unit install would write — same argument validation
-// and rendering — but performs no euid, token or on-disk checks and writes
-// nothing: the unit goes to stdout for review or piping.
-func servicePrint(args []string) error {
+// print renders the unit install would write — same argument validation and
+// rendering — but performs no managedBy, euid, token, or on-disk checks and
+// writes nothing: the unit goes to w for review or piping.
+func (e serviceEnv) print(w io.Writer, args []string) error {
 	if len(args) == 0 {
 		serviceUsage()
 		return errUsage
@@ -564,8 +621,8 @@ func servicePrint(args []string) error {
 	if err != nil {
 		return err
 	}
-	fmt.Print(unit)
-	return nil
+	_, err = fmt.Fprint(w, unit)
+	return err
 }
 
 // uninstall disables and removes the unit; the env files and

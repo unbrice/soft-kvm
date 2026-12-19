@@ -19,6 +19,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime"
+	"runtime/debug"
 	"slices"
 	"strconv"
 	"strings"
@@ -39,12 +40,34 @@ import (
 	"github.com/unbrice/soft-kvm/state"
 )
 
+// commit is set via -X main.commit=<rev> on builds without .git (e.g. Nix).
+var commit string
+
+// managedBy is set via -X main.managedBy=<packager> to hide and disable service install.
+var managedBy string
+
 // errUsage marks flag-parse failures: the FlagSet has already printed the
 // error and its defaults, so main only sets the exit code.
 var errUsage = errors.New("usage")
 
-// errToken marks the missing-or-weak-SOFTKVM_TOKEN configuration error.
-var errToken = errors.New("SOFTKVM_TOKEN is required")
+// errToken marks shared-secret configuration errors (exit code 2).
+var errToken = errors.New("invalid shared token")
+
+// tokenError wraps err so errors.Is(err, errToken) matches without prepending errToken's text.
+type tokenError struct {
+	err error
+}
+
+func (e *tokenError) Error() string        { return e.err.Error() }
+func (e *tokenError) Unwrap() error        { return e.err }
+func (e *tokenError) Is(target error) bool { return target == errToken }
+
+func tokenErrorf(format string, args ...any) error {
+	return &tokenError{err: fmt.Errorf(format, args...)}
+}
+
+// errTokenMissing marks the case where neither token env var is set.
+var errTokenMissing error = &tokenError{err: errors.New("SOFTKVM_TOKEN or SOFTKVM_TOKEN_FILE is required")}
 
 // errHelp marks -h/--help. The FlagSet has printed the usage, and asking
 // for help is not a failure: main exits 0.
@@ -116,7 +139,9 @@ func main() {
 	var err error
 	switch os.Args[1] {
 	case "help", "--help", "-h":
-		usageTo(os.Stdout)
+		usageTo(os.Stdout, managedBy)
+	case "version", "--version":
+		err = versionCmd()
 	case "serve":
 		err = serveCmd(ctx)
 	case "activate":
@@ -149,36 +174,41 @@ func main() {
 	}
 }
 
-func usage() { usageTo(os.Stderr) }
+func usage() { usageTo(os.Stderr, managedBy) }
 
-func usageTo(w io.Writer) {
+func usageTo(w io.Writer, managed string) {
+	serviceLine := "\n  service <install|print|uninstall> [serve|connect] [args]"
+	if managed != "" {
+		serviceLine = ""
+	}
 	_, _ = fmt.Fprintf(w, `usage: %s <command> [args]
 
   serve [IP:]PORT [--state PATH] [--instance NAME] [--no-advertise]
   activate ID [--server HOST:PORT] [--force]
   connect --trigger NAME[,...] [--declare-screen DECL]... [--declare-hid DECL]...
           [-A COMMAND]... [-D COMMAND]... [flags]
-  detect
-  service <install|print|uninstall> [serve|connect] [args]
+  detect%s
+  version
 
-Flags precede positional arguments. SOFTKVM_TOKEN (env) is required for
-serve, activate and connect; detect needs no token. SOFTKVM_SERVER (HOST:PORT)
-overrides mDNS server discovery; SOFTKVM_LOG=debug turns on debug logs.
-connect's -A (--on-activation) and -D (--on-deactivation) commands run in
-parallel when this host becomes, or stops being, the owner; each is one quoted
-string, split into an argv with no shell expansion. "take-screen" and
-"take-hid" are built-in -A commands that connect runs in-process instead of
-exec'ing them, coalescing both into one take request so screen and peripheral
-assignments land together. They post this host's --declare-screen and
---declare-hid declarations so the other hosts move the monitor and the
-peripherals here. -D refuses them: only the owner takes. detect prints the
-connect line that fits this host.
-`, platform.ProgName)
+Flags precede positional arguments. SOFTKVM_TOKEN or SOFTKVM_TOKEN_FILE (env)
+is required for serve, activate and connect; detect and version need no token.
+SOFTKVM_SERVER (HOST:PORT) overrides mDNS server discovery; SOFTKVM_LOG=debug
+turns on debug logs. connect's -A (--on-activation) and -D (--on-deactivation)
+commands run in parallel when this host becomes, or stops being, the owner;
+each is one quoted string, split into an argv with no shell expansion.
+"take-screen" and "take-hid" are built-in -A commands that connect runs
+in-process instead of exec'ing them, coalescing both into one take request so
+screen and peripheral assignments land together. They post this host's
+--declare-screen and --declare-hid declarations so the other hosts move the
+monitor and the peripherals here. -D refuses them: only the owner takes.
+detect prints the connect line that fits this host.
+`, platform.ProgName, serviceLine)
 }
 
 const (
-	tokenMinLen  = 16
-	tokenGoodLen = 32
+	tokenMinLen       = 16
+	tokenGoodLen      = 32
+	maxTokenFileBytes = 4096
 )
 
 // checkToken validates the shared secret's length and character set: refuses
@@ -188,27 +218,85 @@ const (
 // so service-install validators can share it.
 func checkToken(token string) (string, error) {
 	if token == "" {
-		return "", errToken
+		return "", errTokenMissing
 	}
 	if len(token) < tokenMinLen {
-		return "", fmt.Errorf("%w: %d chars is too short, need %d+ (generate one, e.g. `openssl rand -hex 32`)", errToken, len(token), tokenMinLen)
+		return "", tokenErrorf("invalid token: %d chars is too short, need %d+ (generate one, e.g. `openssl rand -hex 32`)", len(token), tokenMinLen)
 	}
 	for i := range len(token) {
 		c := token[i]
 		if c <= ' ' || c > '~' || c == '"' || c == '\'' || c == '\\' {
-			return "", fmt.Errorf("%w: must be printable ASCII without whitespace, quotes or backslashes", errToken)
+			return "", tokenErrorf("invalid token: must be printable ASCII without whitespace, quotes or backslashes")
 		}
 	}
 	if len(token) < tokenGoodLen {
-		slog.Warn("SOFTKVM_TOKEN is short; prefer a generated token of 32+ chars (openssl rand -hex 32)", "length", len(token))
+		slog.Warn("shared token is short; prefer a generated token of 32+ chars (openssl rand -hex 32)", "length", len(token))
 	}
 	return token, nil
 }
 
-// requireToken reads the shared secret from SOFTKVM_TOKEN rather than a CLI
-// flag so it never appears in process lists or shell history.
+// readTokenFile reads a raw shared secret from path with a bounded read (so a
+// non-regular path like /dev/zero cannot OOM or hang), trims trailing \r\n,
+// validates with checkToken, and warns when the opened file is world-accessible
+// (mode & 0o007 != 0; group bits are allowed because systemd's LoadCredential
+// POSIX ACL sets group mask bits on NixOS, and f.Stat follows symlinks such as
+// sops-nix/agenix /run/secrets/*).
+func readTokenFile(path string) (string, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", tokenErrorf("SOFTKVM_TOKEN_FILE %q: %w", path, err)
+	}
+	defer func() { _ = f.Close() }()
+
+	info, err := f.Stat()
+	if err != nil {
+		return "", tokenErrorf("SOFTKVM_TOKEN_FILE %q: %w", path, err)
+	}
+	if info.IsDir() {
+		return "", tokenErrorf("SOFTKVM_TOKEN_FILE %q is a directory", path)
+	}
+
+	raw, err := io.ReadAll(io.LimitReader(f, maxTokenFileBytes+1))
+	if err != nil {
+		return "", tokenErrorf("SOFTKVM_TOKEN_FILE %q: %w", path, err)
+	}
+	if len(raw) > maxTokenFileBytes {
+		return "", tokenErrorf("SOFTKVM_TOKEN_FILE %q exceeds %d bytes", path, maxTokenFileBytes)
+	}
+
+	trimmed := strings.TrimRight(string(raw), "\r\n")
+	if trimmed == "" {
+		return "", tokenErrorf("SOFTKVM_TOKEN_FILE %q is empty", path)
+	}
+	tok, err := checkToken(trimmed)
+	if err != nil {
+		return "", fmt.Errorf("SOFTKVM_TOKEN_FILE %q: %w", path, err)
+	}
+	if mode := info.Mode().Perm(); mode&0o007 != 0 {
+		slog.Warn("SOFTKVM_TOKEN_FILE is world-accessible; tighten permissions (e.g. chmod 600)",
+			"path", path, "mode", fmt.Sprintf("%04o", mode))
+	}
+	return tok, nil
+}
+
+// resolveToken resolves and validates the shared secret from either an inline
+// value (SOFTKVM_TOKEN) or a secret file path (SOFTKVM_TOKEN_FILE), refusing
+// when both are set simultaneously. Reads no environment variables so
+// service-install validators and unit tests can share it.
+func resolveToken(token, tokenFile string) (string, error) {
+	if token != "" && tokenFile != "" {
+		return "", tokenErrorf("set only one of SOFTKVM_TOKEN or SOFTKVM_TOKEN_FILE, not both")
+	}
+	if tokenFile != "" {
+		return readTokenFile(tokenFile)
+	}
+	return checkToken(token)
+}
+
+// requireToken reads the shared secret from SOFTKVM_TOKEN or SOFTKVM_TOKEN_FILE
+// rather than a CLI flag so it never appears in process lists or shell history.
 func requireToken() (string, error) {
-	return checkToken(os.Getenv("SOFTKVM_TOKEN"))
+	return resolveToken(os.Getenv("SOFTKVM_TOKEN"), os.Getenv("SOFTKVM_TOKEN_FILE"))
 }
 
 // rejectExtraArgs fails a subcommand that expects at most want positional
@@ -753,4 +841,67 @@ func detectCmd(ctx context.Context) error {
 		return errUsage
 	}
 	return detect.Run(ctx, os.Stdout)
+}
+
+func versionCmd() error {
+	return runVersion(os.Args[2:], os.Stdout, os.Stderr)
+}
+
+func runVersion(args []string, out, errOut io.Writer) error {
+	fs := flag.NewFlagSet("version", flag.ContinueOnError)
+	fs.SetOutput(errOut)
+	fs.Usage = func() {
+		_, _ = fmt.Fprintf(fs.Output(), "usage: %s version\n", platform.ProgName)
+	}
+	if err := parseArgs(fs, args); err != nil {
+		return err
+	}
+	if err := rejectExtraArgs("version", fs.Args(), 0); err != nil {
+		_, _ = fmt.Fprintln(errOut, err)
+		return errUsage
+	}
+	bi, _ := debug.ReadBuildInfo()
+	_, err := fmt.Fprintln(out, formatVersion(bi, commit, runtime.GOOS, runtime.GOARCH))
+	return err
+}
+
+// formatVersion renders the build version from runtime/debug.BuildInfo,
+// falling back to commitOverride (set by Nix builds via -X main.commit=...)
+// when Main.Version is absent or "(devel)".
+func formatVersion(bi *debug.BuildInfo, commitOverride, goos, goarch string) string {
+	var (
+		ver      string
+		rev      string
+		modified bool
+	)
+	if bi != nil {
+		ver = bi.Main.Version
+		for _, s := range bi.Settings {
+			switch s.Key {
+			case "vcs.revision":
+				rev = s.Value
+			case "vcs.modified":
+				modified = s.Value == "true"
+			}
+		}
+	}
+
+	if ver == "" || ver == "(devel)" {
+		if commitOverride != "" {
+			return fmt.Sprintf("soft-kvm nix-%s (%s/%s)", commitOverride, goos, goarch)
+		}
+		ver = "(devel)"
+	}
+
+	if len(rev) > 12 {
+		rev = rev[:12]
+	}
+	dirty := ""
+	if modified && !strings.HasSuffix(ver, "+dirty") {
+		dirty = "+dirty"
+	}
+	if rev != "" && !strings.Contains(ver, rev) {
+		return fmt.Sprintf("soft-kvm %s (%s%s, %s/%s)", ver, rev, dirty, goos, goarch)
+	}
+	return fmt.Sprintf("soft-kvm %s%s (%s/%s)", ver, dirty, goos, goarch)
 }

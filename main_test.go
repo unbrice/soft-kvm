@@ -15,7 +15,11 @@ import (
 	"iter"
 	"log/slog"
 	"net/http"
+	"os"
+	"path/filepath"
 	"regexp"
+	"runtime"
+	"runtime/debug"
 	"slices"
 	"strings"
 	"testing"
@@ -26,6 +30,7 @@ import (
 )
 
 func TestRequireToken(t *testing.T) {
+	t.Setenv("SOFTKVM_TOKEN_FILE", "")
 	okMin := strings.Repeat("a", tokenMinLen)
 	okGood := strings.Repeat("a", tokenGoodLen)
 	for _, want := range []string{okMin, okGood} {
@@ -35,8 +40,12 @@ func TestRequireToken(t *testing.T) {
 		}
 	}
 
+	t.Setenv("SOFTKVM_TOKEN", "")
+	if _, err := requireToken(); !errors.Is(err, errToken) || !errors.Is(err, errTokenMissing) || err.Error() != "SOFTKVM_TOKEN or SOFTKVM_TOKEN_FILE is required" {
+		t.Errorf("empty token: got %v, want errToken/errTokenMissing with missing-token message", err)
+	}
+
 	bad := []string{
-		"",
 		strings.Repeat("a", tokenMinLen-1),
 		okGood + "\nLD_PRELOAD=/tmp/x",
 		okGood + "\r",
@@ -52,8 +61,344 @@ func TestRequireToken(t *testing.T) {
 	}
 	for _, tok := range bad {
 		t.Setenv("SOFTKVM_TOKEN", tok)
-		if _, err := requireToken(); !errors.Is(err, errToken) {
-			t.Errorf("token %q: got %v, want errToken", tok, err)
+		_, err := requireToken()
+		if !errors.Is(err, errToken) || errors.Is(err, errTokenMissing) {
+			t.Errorf("token %q: got %v, want non-missing errToken", tok, err)
+		}
+		if err != nil && (strings.Contains(err.Error(), "is required") || !strings.HasPrefix(err.Error(), "invalid token: ")) {
+			t.Errorf("token %q: misleading error %q", tok, err.Error())
+		}
+	}
+}
+
+func TestRequireTokenFile(t *testing.T) {
+	okGood := strings.Repeat("a", tokenGoodLen)
+	writeSecret := func(t *testing.T, name, content string, mode os.FileMode) string {
+		t.Helper()
+		p := filepath.Join(t.TempDir(), name)
+		if err := os.WriteFile(p, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(p, mode); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	captureWarns := func(t *testing.T) *bytes.Buffer {
+		t.Helper()
+		var buf bytes.Buffer
+		prev := slog.Default()
+		t.Cleanup(func() { slog.SetDefault(prev) })
+		slog.SetDefault(slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelWarn})))
+		return &buf
+	}
+
+	t.Run("trailing newlines trimmed and tight modes do not warn", func(t *testing.T) {
+		warns := captureWarns(t)
+		t.Setenv("SOFTKVM_TOKEN", "")
+		for _, tc := range []struct {
+			name    string
+			content string
+			mode    os.FileMode
+		}{
+			{"plain 0600", okGood, 0o600},
+			{"lf 0400", okGood + "\n", 0o400},
+			{"crlf 0600", okGood + "\r\n", 0o600},
+			{"multiple trailing newlines", okGood + "\r\n\n", 0o600},
+			// Group bits are allowed so systemd LoadCredential POSIX ACL masks on NixOS do not false-positive.
+			{"group-readable 0640", okGood + "\n", 0o640},
+			{"group-readable 0440", okGood + "\n", 0o440},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				warns.Reset()
+				p := writeSecret(t, "token", tc.content, tc.mode)
+				t.Setenv("SOFTKVM_TOKEN_FILE", p)
+				got, err := requireToken()
+				if err != nil || got != okGood {
+					t.Fatalf("got %q, %v; want %q, nil", got, err, okGood)
+				}
+				if warns.Len() != 0 {
+					t.Errorf("unexpected warning for mode %04o: %s", tc.mode, warns.String())
+				}
+			})
+		}
+	})
+
+	t.Run("world-accessible bits warn", func(t *testing.T) {
+		warns := captureWarns(t)
+		t.Setenv("SOFTKVM_TOKEN", "")
+		for _, mode := range []os.FileMode{0o644, 0o604, 0o602, 0o601} {
+			warns.Reset()
+			p := writeSecret(t, "token", okGood+"\n", mode)
+			t.Setenv("SOFTKVM_TOKEN_FILE", p)
+			got, err := requireToken()
+			if err != nil || got != okGood {
+				t.Fatalf("mode %04o: got %q, %v; want %q, nil", mode, got, err, okGood)
+			}
+			if !strings.Contains(warns.String(), "world-accessible") {
+				t.Errorf("mode %04o: expected world-accessible warning, got %q", mode, warns.String())
+			}
+		}
+	})
+
+	t.Run("symlinks inspect target permissions", func(t *testing.T) {
+		warns := captureWarns(t)
+		t.Setenv("SOFTKVM_TOKEN", "")
+
+		// Symlink (0777) -> 0600 target (sops-nix / agenix shape): must not warn.
+		tightTarget := writeSecret(t, "secret", okGood+"\n", 0o600)
+		tightLink := filepath.Join(t.TempDir(), "link-tight")
+		if err := os.Symlink(tightTarget, tightLink); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("SOFTKVM_TOKEN_FILE", tightLink)
+		got, err := requireToken()
+		if err != nil || got != okGood {
+			t.Fatalf("tight symlink: got %q, %v; want %q, nil", got, err, okGood)
+		}
+		if warns.Len() != 0 {
+			t.Errorf("tight symlink should not warn: %s", warns.String())
+		}
+
+		// Symlink -> 0644 target: must warn.
+		looseTarget := writeSecret(t, "secret", okGood+"\n", 0o644)
+		looseLink := filepath.Join(t.TempDir(), "link-loose")
+		if err := os.Symlink(looseTarget, looseLink); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("SOFTKVM_TOKEN_FILE", looseLink)
+		got, err = requireToken()
+		if err != nil || got != okGood {
+			t.Fatalf("loose symlink: got %q, %v; want %q, nil", got, err, okGood)
+		}
+		if !strings.Contains(warns.String(), "world-accessible") {
+			t.Errorf("loose symlink: expected world-accessible warning, got %q", warns.String())
+		}
+	})
+
+	t.Run("both SOFTKVM_TOKEN and SOFTKVM_TOKEN_FILE refused", func(t *testing.T) {
+		p := writeSecret(t, "token", okGood, 0o600)
+		t.Setenv("SOFTKVM_TOKEN", okGood)
+		t.Setenv("SOFTKVM_TOKEN_FILE", p)
+		_, err := requireToken()
+		if !errors.Is(err, errToken) || errors.Is(err, errTokenMissing) {
+			t.Fatalf("both set: got %v, want non-missing errToken", err)
+		}
+		if want := "set only one of SOFTKVM_TOKEN or SOFTKVM_TOKEN_FILE, not both"; err.Error() != want {
+			t.Fatalf("both set: got %q, want %q", err.Error(), want)
+		}
+	})
+
+	t.Run("missing, directory, empty, and malformed files fail", func(t *testing.T) {
+		t.Setenv("SOFTKVM_TOKEN", "")
+		assertFileErr := func(t *testing.T, label string, err error) {
+			t.Helper()
+			if !errors.Is(err, errToken) || errors.Is(err, errTokenMissing) {
+				t.Errorf("%s: got %v, want non-missing errToken", label, err)
+				return
+			}
+			if strings.Contains(err.Error(), "is required") || !strings.HasPrefix(err.Error(), "SOFTKVM_TOKEN_FILE ") {
+				t.Errorf("%s: unexpected error wording %q", label, err.Error())
+			}
+		}
+
+		missing := filepath.Join(t.TempDir(), "missing")
+		t.Setenv("SOFTKVM_TOKEN_FILE", missing)
+		_, err := requireToken()
+		if !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("missing file: got %v, want ErrNotExist", err)
+		}
+		assertFileErr(t, "missing file", err)
+
+		t.Setenv("SOFTKVM_TOKEN_FILE", t.TempDir())
+		_, err = requireToken()
+		assertFileErr(t, "directory", err)
+
+		for _, content := range []string{"", "\n", "\r\n", "short", okGood + "\nextra\n", " " + okGood} {
+			p := writeSecret(t, "bad", content, 0o600)
+			t.Setenv("SOFTKVM_TOKEN_FILE", p)
+			_, err := requireToken()
+			assertFileErr(t, "content "+content, err)
+		}
+	})
+
+	t.Run("bounded read rejects oversized file and /dev/zero", func(t *testing.T) {
+		warns := captureWarns(t)
+		t.Setenv("SOFTKVM_TOKEN", "")
+
+		big := writeSecret(t, "big", strings.Repeat("a", maxTokenFileBytes+1), 0o600)
+		t.Setenv("SOFTKVM_TOKEN_FILE", big)
+		if _, err := requireToken(); !errors.Is(err, errToken) || errors.Is(err, errTokenMissing) || strings.Contains(err.Error(), "is required") {
+			t.Fatalf("oversized file: got %v, want clean non-missing errToken", err)
+		}
+
+		if _, err := os.Stat("/dev/zero"); err == nil {
+			warns.Reset()
+			t.Setenv("SOFTKVM_TOKEN_FILE", "/dev/zero")
+			if _, err := requireToken(); !errors.Is(err, errToken) || errors.Is(err, errTokenMissing) || strings.Contains(err.Error(), "is required") {
+				t.Fatalf("/dev/zero: got %v, want clean non-missing errToken", err)
+			}
+			if warns.Len() != 0 {
+				t.Errorf("/dev/zero should fail before warning: %s", warns.String())
+			}
+		}
+	})
+}
+
+func TestFormatVersion(t *testing.T) {
+	fullRev := "0123456789abcdef0123456789abcdef01234567"
+	bi := func(ver string, settings ...debug.BuildSetting) *debug.BuildInfo {
+		return &debug.BuildInfo{
+			Main:     debug.Module{Version: ver},
+			Settings: settings,
+		}
+	}
+	rev := func(v string) debug.BuildSetting { return debug.BuildSetting{Key: "vcs.revision", Value: v} }
+	mod := func(v string) debug.BuildSetting { return debug.BuildSetting{Key: "vcs.modified", Value: v} }
+
+	cases := []struct {
+		name           string
+		bi             *debug.BuildInfo
+		commitOverride string
+		goos, goarch   string
+		want           string
+	}{
+		{
+			name: "tagged go install without vcs",
+			bi:   bi("v0.1.0"),
+			goos: "linux", goarch: "amd64",
+			want: "soft-kvm v0.1.0 (linux/amd64)",
+		},
+		{
+			name: "tagged goreleaser build with vcs",
+			bi:   bi("v0.1.0", rev(fullRev), mod("false")),
+			goos: "darwin", goarch: "arm64",
+			want: "soft-kvm v0.1.0 (0123456789ab, darwin/arm64)",
+		},
+		{
+			name: "tagged dirty does not duplicate +dirty",
+			bi:   bi("v0.1.0+dirty", rev(fullRev), mod("true")),
+			goos: "linux", goarch: "amd64",
+			want: "soft-kvm v0.1.0+dirty (0123456789ab, linux/amd64)",
+		},
+		{
+			name: "pseudo-version does not repeat revision",
+			bi:   bi("v0.1.1-0.20260401000000-0123456789ab", rev(fullRev), mod("false")),
+			goos: "linux", goarch: "amd64",
+			want: "soft-kvm v0.1.1-0.20260401000000-0123456789ab (linux/amd64)",
+		},
+		{
+			name:           "nix build with (devel) uses main.commit",
+			bi:             bi("(devel)"),
+			commitOverride: "a1b2c3d",
+			goos:           "linux", goarch: "amd64",
+			want: "soft-kvm nix-a1b2c3d (linux/amd64)",
+		},
+		{
+			name:           "nix dirty build with empty Main.Version",
+			bi:             bi(""),
+			commitOverride: "dirty",
+			goos:           "linux", goarch: "arm64",
+			want: "soft-kvm nix-dirty (linux/arm64)",
+		},
+		{
+			name:           "nix build with nil BuildInfo",
+			bi:             nil,
+			commitOverride: "a1b2c3d",
+			goos:           "linux", goarch: "amd64",
+			want: "soft-kvm nix-a1b2c3d (linux/amd64)",
+		},
+		{
+			name:           "tagged version takes precedence over commitOverride",
+			bi:             bi("v0.1.0"),
+			commitOverride: "a1b2c3d",
+			goos:           "linux", goarch: "amd64",
+			want: "soft-kvm v0.1.0 (linux/amd64)",
+		},
+		{
+			name: "local devel build with clean vcs",
+			bi:   bi("(devel)", rev(fullRev), mod("false")),
+			goos: "linux", goarch: "amd64",
+			want: "soft-kvm (devel) (0123456789ab, linux/amd64)",
+		},
+		{
+			name: "local devel build with modified vcs",
+			bi:   bi("(devel)", rev(fullRev), mod("true")),
+			goos: "linux", goarch: "amd64",
+			want: "soft-kvm (devel) (0123456789ab+dirty, linux/amd64)",
+		},
+		{
+			name: "bare devel fallback",
+			bi:   nil,
+			goos: "linux", goarch: "amd64",
+			want: "soft-kvm (devel) (linux/amd64)",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := formatVersion(tc.bi, tc.commitOverride, tc.goos, tc.goarch); got != tc.want {
+				t.Errorf("got %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestRunVersion(t *testing.T) {
+	var out, errOut bytes.Buffer
+	if err := runVersion(nil, &out, &errOut); err != nil {
+		t.Fatalf("runVersion(nil): %v", err)
+	}
+	wantPlatform := runtime.GOOS + "/" + runtime.GOARCH
+	if !strings.HasPrefix(out.String(), "soft-kvm ") || !strings.Contains(out.String(), wantPlatform) {
+		t.Errorf("unexpected version output: %q", out.String())
+	}
+
+	out.Reset()
+	errOut.Reset()
+	if err := runVersion([]string{"--help"}, &out, &errOut); !errors.Is(err, errHelp) {
+		t.Errorf("--help: got %v, want errHelp", err)
+	}
+
+	for _, bad := range [][]string{{"extra"}, {"--unknown"}} {
+		out.Reset()
+		errOut.Reset()
+		if err := runVersion(bad, &out, &errOut); !errors.Is(err, errUsage) {
+			t.Errorf("runVersion(%q): got %v, want errUsage", bad, err)
+		}
+	}
+}
+
+func TestUsageTo(t *testing.T) {
+	var buf bytes.Buffer
+	usageTo(&buf, "")
+	unmanaged := buf.String()
+	for _, want := range []string{
+		"  serve ",
+		"  activate ",
+		"  connect ",
+		"  detect\n",
+		"  service <install|print|uninstall> [serve|connect] [args]\n",
+		"  version\n",
+	} {
+		if !strings.Contains(unmanaged, want) {
+			t.Errorf("unmanaged usage omitted %q:\n%s", want, unmanaged)
+		}
+	}
+
+	for _, managed := range []string{"nix", "apt"} {
+		buf.Reset()
+		usageTo(&buf, managed)
+		out := buf.String()
+		if strings.Contains(out, "service") {
+			t.Errorf("managedBy=%q usage should omit service subcommand:\n%s", managed, out)
+		}
+		if !strings.Contains(out, "  detect\n  version\n") {
+			t.Errorf("managedBy=%q usage left unexpected formatting between detect and version:\n%s", managed, out)
+		}
+		for _, want := range []string{"  serve ", "  activate ", "  connect "} {
+			if !strings.Contains(out, want) {
+				t.Errorf("managedBy=%q usage omitted %q:\n%s", managed, want, out)
+			}
 		}
 	}
 }
