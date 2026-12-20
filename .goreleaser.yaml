@@ -11,13 +11,13 @@ version: 2
 project_name: soft-kvm
 
 builds:
-  - main: .
+  - id: linux
+    main: .
     binary: soft-kvm
     env:
       - CGO_ENABLED=0
     goos:
       - linux
-      - darwin
     goarch:
       - amd64
       - arm64
@@ -25,16 +25,54 @@ builds:
       - -trimpath
     ldflags:
       - -s -w
+
+  # Apple Silicon only: macOS DDC/CI and display guards use Apple's IOAVService
+  # (DCPAVServiceProxy), which does not exist on Intel Macs. Packaged as a
+  # minimal .app bundle so macOS 15+ Local Network privacy can resolve it via
+  # LaunchServices when run from a user LaunchAgent.
+  - id: darwin
+    main: .
+    binary: soft-kvm.app/Contents/MacOS/soft-kvm
+    env:
+      - CGO_ENABLED=0
+    goos:
+      - darwin
+    goarch:
+      - arm64
+    flags:
+      - -trimpath
+    ldflags:
+      - -s -w
     hooks:
       post:
-        - cmd: sh deploy/sign-darwin.sh "{{ .Os }}" "{{ .Path }}"
+        - cmd: sh deploy/sign-darwin.sh "{{ .Path }}" "{{ .Version }}"
           output: true
 
 archives:
-  - formats:
+  - id: linux
+    ids:
+      - linux
+    formats:
       - tar.gz
     # No version in the name, so releases/latest/download/... links stay stable.
     name_template: "{{ .ProjectName }}_{{ .Os }}_{{ .Arch }}"
+
+  - id: darwin
+    ids:
+      - darwin
+    formats:
+      - tar.gz
+    name_template: "{{ .ProjectName }}_{{ .Os }}_{{ .Arch }}"
+    files:
+      - README.md
+      - CHANGELOG.md
+      - LICENSES/*
+      - src: dist/darwin-bundle/Contents/Info.plist
+        dst: soft-kvm.app/Contents
+        strip_parent: true
+      - src: dist/darwin-bundle/Contents/_CodeSignature/CodeResources
+        dst: soft-kvm.app/Contents/_CodeSignature
+        strip_parent: true
 
 checksum:
   name_template: "checksums.txt"

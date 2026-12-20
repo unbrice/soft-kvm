@@ -13,6 +13,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -123,6 +124,12 @@ func TestRankAddrs(t *testing.T) {
 }
 
 func TestBrowseSkipsForeignToken(t *testing.T) {
+	if runtime.GOOS == "darwin" {
+		// grandcat/zeroconf@v1.0.0's Register(..., nil) probes every multicast
+		// interface (including awdl0/llw0/utun*), where ipv4.WriteTo can block
+		// in pollDesc.waitWrite holding FD.writeLock so Server.Shutdown hangs.
+		t.Skip("grandcat/zeroconf Server.Shutdown deadlocks on macOS multicast interfaces")
+	}
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatalf("listen: %v", err)

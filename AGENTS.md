@@ -57,19 +57,23 @@ every host, six subcommands:
   `--declare-screen` flag for its monitor: it probes the backend, reports why it
   fails when it does, and names the mapping table when the monitor's brand needs
   one.
-- `service <install|print|uninstall> [serve|connect] [args]` — Linux only:
-  validates with the `serve`/`connect` flag sets and installs, prints or removes
-  the canonical systemd units from `units/`, baking the raw argv into
-  `ExecStart=`; the coordinator step copies the binary to
-  `/usr/local/bin/soft-kvm` and writes `/etc/soft-kvm/env`, the agent step
-  writes `~/.config/soft-kvm/env` (both `0600`, embedding the resolved token
-  value from `SOFTKVM_TOKEN` or `SOFTKVM_TOKEN_FILE`). Packagers can build with
-  `-X main.managedBy=<packager>` (e.g. `nix` in `flake.nix`) to hide `service`
-  from `--help` and refuse `service install` — pointing Nix builds to
-  `nixosModules.default` and other packagers to their package manager
-  (`service
-  print` and `service uninstall` remain available if invoked
-  directly). On macOS it points at launchd.
+- `service <install|print|uninstall> ...` — validates with the `serve`/`connect`
+  flag sets and installs, prints, or removes the host's service definition. On
+  Linux (`[serve|connect] [args]`) it uses the canonical systemd units from
+  `units/`, baking the raw argv into `ExecStart=`: the coordinator step copies
+  the binary to `/usr/local/bin/soft-kvm` and writes `/etc/soft-kvm/env`, the
+  agent step writes `~/.config/soft-kvm/env` (both `0600`, embedding the
+  resolved token value from `SOFTKVM_TOKEN` or `SOFTKVM_TOKEN_FILE`). On macOS
+  (client-only: `install [connect flags]`, `print <connect flags>`, `uninstall`;
+  `serve` is refused), it registers the enclosing `soft-kvm.app` bundle with
+  LaunchServices (`lsregister -f`), writes a `0600` token file under
+  `~/Library/Application Support/soft-kvm/token`, installs the user LaunchAgent
+  plist in `~/Library/LaunchAgents` with `AssociatedBundleIdentifiers` and
+  `SOFTKVM_TOKEN_FILE`, and loads it with `launchctl bootstrap`. Packagers can
+  build with `-X main.managedBy=<packager>` (e.g. `nix` in `flake.nix`) to hide
+  `service` from `--help` and refuse `service install` — pointing Nix builds to
+  `nixosModules.default` and other packagers to their package manager (`service
+  print` and `service uninstall` remain available if invoked directly).
 - `version` (also `--version`; no `-v`) — prints build version, commit, and
   target `GOOS/GOARCH` from `runtime/debug.ReadBuildInfo()`, with an optional
   `main.commit` override used only by Nix builds (`nix-<shortRev>`).
@@ -101,7 +105,7 @@ and `screen`; `model` imports `state`; `client` imports `state` and `identity`;
 
 | Package    | Files                                               | Concern                                                                                                                                                                                                                            |
 | ---------- | --------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| (root)     | `main.go`, `log.go`, `service_*.go`                 | CLI dispatch, one `flag.FlagSet` per subcommand, token checks, wiring; the terminal log format; the systemd service installer (Linux)                                                                                              |
+| (root)     | `main.go`, `log.go`, `service*.go`                  | CLI dispatch, one `flag.FlagSet` per subcommand, token checks, wiring; the terminal log format; the systemd (Linux) and launchd (macOS) service installer                                                                          |
 | `state`    | `state.go`                                          | the `/state` wire types — assignments and takes among them — host ID validation (`ValidID`), and atomic JSON persistence                                                                                                           |
 | `model`    | `decider.go`                                        | the pure decision state machine, `Decide(now, Observation) ([]Decision, wake)`: no I/O, no goroutines, no clock                                                                                                                    |
 | `identity` | `tls.go`                                            | TLS server identity, derived client certificate and `kh=` fingerprint from the shared secret, via `crypto/hkdf`                                                                                                                    |
@@ -240,9 +244,11 @@ jj sharp edges:
 Two workflows publish binaries:
 
 - `unstable.yml` triggers on a commit to master that changes a non-Markdown
-  file: it runs `just check`, `nix flake check`, and
-  `nix build --no-link .#default`, then builds with goreleaser and replaces the
-  rolling `unstable` pre-release and tag with the result.
+  file: it runs `just test-unit` on `macos-latest` (`darwin-test`, exercising
+  `*_darwin_test.go` including `TestLoadIOKit`), then on `ubuntu-latest` runs
+  `just check`, `nix flake check`, and `nix build --no-link .#default`, builds
+  with goreleaser, and replaces the rolling `unstable` pre-release and tag with
+  the result.
 - `stable.yml` triggers on a commit to master that changes `CHANGELOG.md`: it
   reads the top `## vX.Y.Z` heading, tags that commit and builds the release
   from the tag, so Go stamps the version into the binary (GoReleaser uses zero
@@ -254,18 +260,22 @@ Two workflows publish binaries:
   `nix/dev/flake.lock`. Both workflows spell out that Markdown set,
   `unstable.yml` as `paths-ignore` and `stable.yml` as its diff guard; change
   them together.
-- Both `unstable.yml` and `stable.yml` run in `environment: release` (so the
-  signing secrets stay scoped to `master`), pin their GitHub Actions to commit
-  SHAs (updated monthly via `.github/dependabot.yml`), and sign `darwin`
-  binaries via GoReleaser's post-build hook `sh deploy/sign-darwin.sh` using
-  `rcodesign` (from `nix/dev#ci`) offline (`--timestamp-url none`, identifier
-  `io.github.unbrice.soft-kvm`) when `SOFTKVM_RELEASE_MACOS_SIGN_P12` and
-  `SOFTKVM_RELEASE_MACOS_SIGN_PASSWORD` are set. On `unbrice/soft-kvm`,
-  `stable.yml` requires both secrets and fails before tagging if either is
-  missing; on forks and in `unstable.yml`, an unset
-  `SOFTKVM_RELEASE_MACOS_SIGN_P12` emits a workflow warning and continues ad-hoc
-  signed, while `SOFTKVM_RELEASE_MACOS_SIGN_P12` without
-  `SOFTKVM_RELEASE_MACOS_SIGN_PASSWORD` fails fast.
+- Both `unstable.yml` and `stable.yml` run release builds in
+  `environment: release` (so the signing secrets stay scoped to `master`), pin
+  their GitHub Actions to commit SHAs (updated monthly via
+  `.github/dependabot.yml`), and package `darwin/arm64` (Apple Silicon only:
+  `IOAVService` does not exist on Intel) as a minimal `soft-kvm.app` bundle via
+  GoReleaser's post-build hook `sh deploy/sign-darwin.sh` (using
+  `deploy/Info.plist` and `rcodesign` from `nix/dev#ci` offline with
+  `--timestamp-url none`, bundle identifier `io.github.unbrice.soft-kvm`). The
+  `.app` bundle is required so LaunchServices indexes
+  `io.github.unbrice.soft-kvm` for macOS 15+ Local Network privacy under a user
+  LaunchAgent (installed via `soft-kvm service install`). On `unbrice/soft-kvm`,
+  both `unstable.yml` and `stable.yml` require `SOFTKVM_RELEASE_MACOS_SIGN_P12`
+  and `SOFTKVM_RELEASE_MACOS_SIGN_PASSWORD` and fail fast if either is missing;
+  on forks, an unset `SOFTKVM_RELEASE_MACOS_SIGN_P12` emits a workflow warning
+  and ad-hoc signs `soft-kvm.app`, while `SOFTKVM_RELEASE_MACOS_SIGN_P12`
+  without `SOFTKVM_RELEASE_MACOS_SIGN_PASSWORD` fails fast.
 - The release skill (`.agents/skills/release/SKILL.md`) writes the changelog
   section with you and ships it; nobody tags or edits a release by hand. Archive
   names carry no version, so

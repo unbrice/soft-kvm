@@ -177,7 +177,7 @@ func main() {
 func usage() { usageTo(os.Stderr, managedBy) }
 
 func usageTo(w io.Writer, managed string) {
-	serviceLine := "\n  service    Install, print, or remove systemd units (Linux)"
+	serviceLine := "\n  service    Install, print, or remove system services"
 	if managed != "" {
 		serviceLine = ""
 	}

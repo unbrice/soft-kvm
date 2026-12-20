@@ -12,7 +12,8 @@ One static binary (`soft-kvm`) provides six subcommands:
 - `activate` — manual ownership switch and re-take from any LAN host.
 - `detect` — probes attached monitors and HID devices and prints the `connect`
   line for this host.
-- `service` — installs, prints, or removes systemd units on Linux.
+- `service` — installs, prints, or removes systemd units (Linux) or the
+  LaunchAgent (macOS).
 - `version` — prints build version, commit, and target platform.
 
 Run `soft-kvm --help` for usage or `soft-kvm detect` to inspect a host's wiring.
@@ -123,31 +124,46 @@ avoids evaluating a second copy of `nixpkgs`:
 }
 ```
 
-### macOS (release tarball)
+### macOS (Apple Silicon release tarball)
 
-Download the latest release archive (`darwin_arm64` on Apple Silicon,
-`darwin_amd64` on Intel) and extract only `soft-kvm` into
-`~/.local/bin/soft-kvm`:
+Download the latest `darwin_arm64` archive, install `soft-kvm.app` into
+`~/Applications`, and symlink `soft-kvm` onto your `PATH` (Intel Macs are not
+supported: macOS DDC/CI and display guards use Apple Silicon's `IOAVService`):
 
 ```sh
-mkdir -p ~/.local/bin
-tmp=$(mktemp ~/.local/bin/.soft-kvm.XXXXXX) &&
-  curl -fsSL https://github.com/unbrice/soft-kvm/releases/latest/download/soft-kvm_darwin_arm64.tar.gz \
-    | tar -xzO soft-kvm > "$tmp" && chmod 755 "$tmp" && mv "$tmp" ~/.local/bin/soft-kvm
+mkdir -p ~/Applications ~/.local/bin
+tmp=$(mktemp -d ~/Applications/.soft-kvm.XXXXXX) && (
+  trap 'rm -rf "$tmp"' EXIT
+  curl -fsSL --proto '=https' --tlsv1.2 https://github.com/unbrice/soft-kvm/releases/latest/download/soft-kvm_darwin_arm64.tar.gz \
+    | tar -xz -C "$tmp" soft-kvm.app &&
+    { [ ! -e ~/Applications/soft-kvm.app ] && [ ! -L ~/Applications/soft-kvm.app ] || mv ~/Applications/soft-kvm.app "$tmp/old.app"; } &&
+    mv "$tmp/soft-kvm.app" ~/Applications/soft-kvm.app &&
+    ln -sf ~/Applications/soft-kvm.app/Contents/MacOS/soft-kvm ~/.local/bin/soft-kvm
+)
 ```
 
-Using `curl` avoids the browser `com.apple.quarantine` attribute, and an atomic
-`mv` from the same directory avoids overwriting a running Mach-O binary in
-place. To verify `checksums.txt` before extracting, use the Linux verification
-snippet above with `shasum -a 256 -c -`.
+Using `curl` avoids the browser `com.apple.quarantine` attribute (the bundle is
+self-signed rather than notarized). To verify `checksums.txt` before extracting,
+fetch both files, check with
+`grep -F " $archive" checksums.txt | shasum -a 256 -c -`, and pass
+`tar -xzf "$archive" -C "$tmp" soft-kvm.app`. If downloaded via a browser,
+verify `checksums.txt` first, then clear quarantine with
+`xattr -dr com.apple.quarantine ~/Applications/soft-kvm.app`.
 
-Ensure `~/.local/bin` is on your `PATH`, then run `soft-kvm detect` to inspect
-this host's monitors and HID devices and generate your `connect` flags. To run
-the agent in the background, create a LaunchAgent plist in
-`~/Library/LaunchAgents` (for example
-`~/Library/LaunchAgents/io.github.unbrice.soft-kvm.plist`) running
-`~/.local/bin/soft-kvm connect ...` with `SOFTKVM_TOKEN_FILE` pointing to a
-`0600` token file.
+Ensure `~/.local/bin` is on your `PATH`, inspect this host's wiring, then follow
+the LaunchAgent setup walkthrough:
+
+```sh
+soft-kvm detect
+soft-kvm service install
+```
+
+`service install` registers `soft-kvm.app` with LaunchServices (required for
+macOS 15+ Local Network privacy), writes a `0600` token file, and installs and
+loads the LaunchAgent in `~/Library/LaunchAgents`. Approve the **Local Network**
+prompt when it appears; if you use HID++ (`take-hid` or `:SLOT` triggers), also
+grant **Input Monitoring** to `~/Applications/soft-kvm.app` in *System Settings
+→ Privacy & Security → Input Monitoring* and restart the agent.
 
 ### `go install`
 
@@ -157,9 +173,10 @@ With Go ≥ 1.27:
 go install github.com/unbrice/soft-kvm@latest
 ```
 
-On macOS, `go install` produces an ad-hoc code signature whose CDHash changes on
-every build, so macOS TCC permissions (Input Monitoring, Local Network) will
-re-prompt on every upgrade. Prefer the signed release tarball on macOS.
+On macOS, prefer the signed `soft-kvm.app` release tarball: `go install` builds
+a bare, ad-hoc-signed binary whose CDHash changes on every build (resetting
+Input Monitoring on each upgrade) and which cannot register with LaunchServices
+(so macOS 15+ Local Network privacy blocks it under a user LaunchAgent).
 
 ## Upgrade
 
@@ -196,17 +213,23 @@ nix flake update soft-kvm
 
 Then rebuild and switch your NixOS configuration (`nixos-rebuild switch`).
 
-### macOS (release tarball)
+### macOS (Apple Silicon release tarball)
 
 ```sh
-tmp=$(mktemp ~/.local/bin/.soft-kvm.XXXXXX) &&
-  curl -fsSL https://github.com/unbrice/soft-kvm/releases/latest/download/soft-kvm_darwin_arm64.tar.gz \
-    | tar -xzO soft-kvm > "$tmp" && chmod 755 "$tmp" && mv "$tmp" ~/.local/bin/soft-kvm &&
-  launchctl kickstart -k "gui/$(id -u)/io.github.unbrice.soft-kvm"
+tmp=$(mktemp -d ~/Applications/.soft-kvm.XXXXXX) && (
+  trap 'rm -rf "$tmp"' EXIT
+  curl -fsSL --proto '=https' --tlsv1.2 https://github.com/unbrice/soft-kvm/releases/latest/download/soft-kvm_darwin_arm64.tar.gz \
+    | tar -xz -C "$tmp" soft-kvm.app &&
+    { [ ! -e ~/Applications/soft-kvm.app ] && [ ! -L ~/Applications/soft-kvm.app ] || mv ~/Applications/soft-kvm.app "$tmp/old.app"; } &&
+    mv "$tmp/soft-kvm.app" ~/Applications/soft-kvm.app &&
+    ln -sf ~/Applications/soft-kvm.app/Contents/MacOS/soft-kvm ~/.local/bin/soft-kvm &&
+    /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister \
+      -f ~/Applications/soft-kvm.app
+) && launchctl kickstart -k "gui/$(id -u)/io.github.unbrice.soft-kvm"
 ```
 
-Replace `io.github.unbrice.soft-kvm` with your LaunchAgent's `Label` if
-different.
+Re-running `lsregister -f` lets macOS Local Network privacy refresh the updated
+bundle's Mach-O UUID automatically without re-prompting.
 
 ## Development
 

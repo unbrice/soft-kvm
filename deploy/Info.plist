@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+SPDX-FileCopyrightText: 2026 The soft-kvm Authors
+
+SPDX-License-Identifier: MIT OR Apache-2.0
+-->
+<plist version="1.0">
+<dict>
+  <key>CFBundleDevelopmentRegion</key>
+  <string>en</string>
+  <key>CFBundleExecutable</key>
+  <string>soft-kvm</string>
+  <key>CFBundleIdentifier</key>
+  <string>io.github.unbrice.soft-kvm</string>
+  <key>CFBundleInfoDictionaryVersion</key>
+  <string>6.0</string>
+  <key>CFBundleName</key>
+  <string>soft-kvm</string>
+  <key>CFBundlePackageType</key>
+  <string>APPL</string>
+  <key>CFBundleShortVersionString</key>
+  <string>__SHORT_VERSION__</string>
+  <key>CFBundleVersion</key>
+  <string>__BUNDLE_VERSION__</string>
+  <key>LSBackgroundOnly</key>
+  <true/>
+  <key>NSLocalNetworkUsageDescription</key>
+  <string>soft-kvm connects to the coordinator on your local network and discovers it via mDNS.</string>
+  <key>NSBonjourServices</key>
+  <array>
+    <string>_soft-kvm._tcp</string>
+  </array>
+</dict>
+</plist>

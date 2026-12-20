@@ -17,7 +17,7 @@ on:
     paths-ignore: ["**.md"]
 
 permissions:
-  contents: write
+  contents: read
 
 # GitHub keeps one pending run per group: in its own group, this workflow
 # cannot cancel a pending stable.yml run. No run is cancelled in progress, so
@@ -27,10 +27,28 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  darwin-test:
+    runs-on: macos-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: nix develop ./nix/dev#ci --command bash -euo pipefail {0}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
+      - uses: nix-community/cache-nix-action@7df957e333c1e5da7721f60227dbba6d06080569 # v7.0.2
+        with:
+          primary-key: nix-${{ runner.os }}-${{ hashFiles('nix/dev/flake.nix', 'nix/dev/flake.lock') }}
+          restore-prefixes-first-match: nix-${{ runner.os }}-
+      - run: just test-unit
+
   unstable:
+    needs: darwin-test
     runs-on: ubuntu-latest
     environment: release
     timeout-minutes: 30
+    permissions:
+      contents: write
     defaults:
       run:
         # Same tools as `nix develop ./nix/dev`, versions from flake.lock.
@@ -62,8 +80,20 @@ jobs:
           SOFTKVM_RELEASE_MACOS_SIGN_PASSWORD: ${{ secrets.SOFTKVM_RELEASE_MACOS_SIGN_PASSWORD }}
         run: |
           set -euo pipefail
-          if [ -z "${SOFTKVM_RELEASE_MACOS_SIGN_P12:-}" ]; then
-            echo "::warning::SOFTKVM_RELEASE_MACOS_SIGN_P12 unset; darwin binaries will be ad-hoc signed"
+          if [ "${GITHUB_REPOSITORY:-}" = "unbrice/soft-kvm" ]; then
+            missing=""
+            if [ -z "${SOFTKVM_RELEASE_MACOS_SIGN_P12:-}" ]; then
+              missing="SOFTKVM_RELEASE_MACOS_SIGN_P12"
+            fi
+            if [ -z "${SOFTKVM_RELEASE_MACOS_SIGN_PASSWORD:-}" ]; then
+              missing="${missing:+$missing, }SOFTKVM_RELEASE_MACOS_SIGN_PASSWORD"
+            fi
+            if [ -n "$missing" ]; then
+              echo "::error::Missing required macOS signing secret(s) for unbrice/soft-kvm unstable build: $missing"
+              exit 1
+            fi
+          elif [ -z "${SOFTKVM_RELEASE_MACOS_SIGN_P12:-}" ]; then
+            echo "::warning::SOFTKVM_RELEASE_MACOS_SIGN_P12 unset; darwin bundle will be ad-hoc signed"
           elif [ -z "${SOFTKVM_RELEASE_MACOS_SIGN_PASSWORD:-}" ]; then
             echo "::error::SOFTKVM_RELEASE_MACOS_SIGN_P12 is set, but SOFTKVM_RELEASE_MACOS_SIGN_PASSWORD is unset or empty"
             exit 1

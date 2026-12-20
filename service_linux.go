@@ -19,7 +19,6 @@ import (
 	"regexp"
 	"slices"
 	"strings"
-	"time"
 
 	"github.com/unbrice/soft-kvm/detect"
 	"github.com/unbrice/soft-kvm/platform"
@@ -39,13 +38,6 @@ const (
 	serveEnvDir     = "/etc/soft-kvm"
 	connectUnitPath = ".config/systemd/user/soft-kvm.service"
 	connectEnvDir   = ".config/soft-kvm"
-
-	// unitSettle is how long install waits before asking whether the unit is
-	// still up. `systemctl start` returns as soon as a Type=simple service has
-	// forked, so a unit that exits immediately — a rejected token, a device
-	// that is not there — reports success and only then starts crash-looping
-	// against Restart=always.
-	unitSettle = 2 * time.Second
 )
 
 // serviceEnv bundles the filesystem root and OS hooks for service install and
@@ -54,7 +46,7 @@ const (
 type serviceEnv struct {
 	root         string
 	managedBy    string
-	unitSettle   time.Duration
+	verify       verifySchedule
 	getEuid      func() int
 	runSystemctl func(ctx context.Context, args ...string) (string, error)
 	journalTail  func(ctx context.Context, scope []string, unit string) string
@@ -63,7 +55,7 @@ type serviceEnv struct {
 func defaultServiceEnv() serviceEnv {
 	return serviceEnv{
 		managedBy:    managedBy,
-		unitSettle:   unitSettle,
+		verify:       defaultVerifySchedule,
 		getEuid:      os.Geteuid,
 		runSystemctl: execSystemctl,
 		journalTail:  execJournalTail,
@@ -98,18 +90,19 @@ func (e serviceEnv) systemctl(ctx context.Context, scope []string, args ...strin
 	return e.runSystemctl(ctx, slices.Concat(scope, args)...)
 }
 
-// verifyUnit reports whether the unit is running, and prints the tail of
-// its journal when it is not: the moment the person who typed install is
-// still watching is the moment to tell them.
+// verifyUnit polls until the unit stays active through the settle window, and
+// prints the tail of its journal when it does not: the moment the person who
+// typed install is still watching is the moment to tell them.
 func (e serviceEnv) verifyUnit(ctx context.Context, scope []string, unit string) error {
-	select {
-	case <-ctx.Done():
-		return context.Cause(ctx)
-	case <-time.After(e.unitSettle):
+	state, ok, err := waitServiceRunning(ctx, e.verify, func(ctx context.Context) (string, bool) {
+		out, _ := e.systemctl(ctx, scope, "is-active", unit)
+		s := strings.TrimSpace(out)
+		return s, s == "active"
+	})
+	if err != nil {
+		return err
 	}
-	out, _ := e.systemctl(ctx, scope, "is-active", unit)
-	state := strings.TrimSpace(out)
-	if state == "active" {
+	if ok {
 		slog.Info("service is running", "unit", unit)
 		return nil
 	}
@@ -152,33 +145,6 @@ Commands:
   print [serve|connect] [args]    Render unit to stdout (no root/token checks)
   uninstall [serve|connect]       Disable and remove unit (keeps env & binary)
 `, platform.ProgName)
-}
-
-// selfExecutable resolves the running binary's absolute path:
-// os.Executable, with exec.LookPath(os.Args[0]) as the fallback.
-func selfExecutable() (string, error) {
-	if p, err := os.Executable(); err == nil {
-		return p, nil
-	}
-	p, err := exec.LookPath(os.Args[0])
-	if err != nil {
-		return "", fmt.Errorf("cannot resolve the running binary's path: %w", err)
-	}
-	return p, nil
-}
-
-// checkInstallManaged refuses service install when the binary was built with
-// -X main.managedBy=<packager> so Nix and distro packages manage services
-// through their package manager instead of writing unmanaged units.
-func checkInstallManaged(managed string) error {
-	switch managed {
-	case "":
-		return nil
-	case "nix":
-		return errors.New("service install is disabled in this nix package; configure services.soft-kvm via nixosModules.default instead")
-	default:
-		return fmt.Errorf("service install is disabled in this %s package; manage the service through your package manager instead", managed)
-	}
 }
 
 // quoteSystemdArg quotes one raw argument for a unit's ExecStart line:
@@ -684,45 +650,6 @@ func (e serviceEnv) uninstallUnit(ctx context.Context, scope []string, unit, uni
 		errs = append(errs, err)
 	}
 	return errors.Join(errs...)
-}
-
-// writeAtomic creates parent directories if needed and replaces path via a
-// synced temp file in the same directory with explicit perm, so a crash never
-// leaves a partial file and an existing looser file cannot keep wider mode.
-func writeAtomic(path string, r io.Reader, perm os.FileMode) error {
-	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return err
-	}
-	tmp, err := os.CreateTemp(dir, "."+filepath.Base(path)+".tmp-*")
-	if err != nil {
-		return err
-	}
-	tmpPath := tmp.Name()
-	ok := false
-	defer func() {
-		if !ok {
-			_ = tmp.Close()
-			_ = os.Remove(tmpPath)
-		}
-	}()
-	if _, err := io.Copy(tmp, r); err != nil {
-		return err
-	}
-	if err := tmp.Chmod(perm); err != nil {
-		return err
-	}
-	if err := tmp.Sync(); err != nil {
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		return err
-	}
-	if err := os.Rename(tmpPath, path); err != nil {
-		return err
-	}
-	ok = true
-	return nil
 }
 
 // copyExecutable copies src to dest atomically with mode 0755.
