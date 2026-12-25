@@ -1,0 +1,3 @@
+{
+  "install": "bash .agents/agy-env-init.sh"
+}
