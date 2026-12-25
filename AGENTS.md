@@ -72,8 +72,10 @@ every host, six subcommands:
   `SOFTKVM_TOKEN_FILE`, and loads it with `launchctl bootstrap`. Packagers can
   build with `-X main.managedBy=<packager>` (e.g. `nix` in `flake.nix`) to hide
   `service` from `--help` and refuse `service install` — pointing Nix builds to
-  `nixosModules.default` and other packagers to their package manager (`service
-  print` and `service uninstall` remain available if invoked directly).
+  `nixosModules.default` and other packagers to their package manager
+  (`service
+  print` and `service uninstall` remain available if invoked
+  directly).
 - `version` (also `--version`; no `-v`) — prints build version, commit, and
   target `GOOS/GOARCH` from `runtime/debug.ReadBuildInfo()`, with an optional
   `main.commit` override used only by Nix builds (`nix-<shortRev>`).
