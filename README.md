@@ -144,11 +144,10 @@ tmp=$(mktemp -d ~/Applications/.soft-kvm.XXXXXX) && (
 
 Using `curl` avoids the browser `com.apple.quarantine` attribute (the bundle is
 self-signed rather than notarized). To verify `checksums.txt` before extracting,
-fetch both files, check with
-`grep -F " $archive" checksums.txt | shasum -a 256 -c -`, and pass
-`tar -xzf "$archive" -C "$tmp" soft-kvm.app`. If downloaded via a browser,
-verify `checksums.txt` first, then clear quarantine with
-`xattr -dr com.apple.quarantine ~/Applications/soft-kvm.app`.
+fetch both files, check with `grep -F " $archive" checksums.txt | shasum -a 256
+-c -`, and pass `tar -xzf "$archive" -C "$tmp" soft-kvm.app`. If downloaded via
+a browser, verify `checksums.txt` first, then clear quarantine with `xattr -dr
+com.apple.quarantine ~/Applications/soft-kvm.app`.
 
 Ensure `~/.local/bin` is on your `PATH`, inspect this host's wiring, then follow
 the LaunchAgent setup walkthrough:

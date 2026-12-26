@@ -6,7 +6,7 @@
   description = "soft-kvm dev shell and build tooling (contributor flake)";
 
   inputs = {
-    nixpkgs.url = "nixpkgs";
+    nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.11";
   };
 
   outputs = { nixpkgs, ... }:

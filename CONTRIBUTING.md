@@ -1,7 +1,7 @@
 # Contributing
 
-Fellow nix users, a flake lives in `nix/dev`, use it with
-`nix develop ./nix/dev` or `direnv allow`. On other systems:
+Fellow nix users, a flake lives in `nix/dev`, use it with `nix develop
+./nix/dev` or `direnv allow`. On other systems:
 
 ```sh
 # Go >= 1.27, just, dprint, reuse

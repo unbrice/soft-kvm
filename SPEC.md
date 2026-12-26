@@ -130,10 +130,10 @@ work; §10 is the integration pass, run at the end.
 2. Mac's `soft-kvm connect`: `POST /claim/mac` (idempotent).
 3. Server: owner changed → `activation++`, `epoch++` → wake all `/wait`
    long-polls. Linux runs its `--on-deactivation` commands, if it has any.
-4. The Mac's agent wakes and sees the ownership come to it
-   (`handled_owner != mac`, `owner == mac`). It runs its `--on-activation`
-   commands: `take-screen` posts the Mac's screen declaration, `take-hid` its
-   device declarations (`POST /take/mac`).
+4. The Mac's agent wakes and sees the ownership come to it (`handled_owner !=
+   mac`, `owner == mac`). It runs its `--on-activation` commands: `take-screen`
+   posts the Mac's screen declaration, `take-hid` its device declarations (`POST
+   /take/mac`).
 5. Server: one **assignment** recorded per name → `epoch++` → wake.
 6. Every other agent wakes and gives away what the assignments name, where it
    can. Linux finds the LG among its monitors and writes `F4:50=D1` to it — the
@@ -163,9 +163,9 @@ it moves its screen or device to the assignee. Giving a screen away is a one-way
 door: after the write, the host that wrote can no longer reach the monitor. Four
 conditions gate an assignment, all required.
 
-- **The taker is the owner, and remains the owner.** The server accepts
-  `POST /take/{id}` only from the current owner, and only under the `activation`
-  its ownership dates from (§7). A host that lost the ownership while its `-A`
+- **The taker is the owner, and remains the owner.** The server accepts `POST
+  /take/{id}` only from the current owner, and only under the `activation` its
+  ownership dates from (§7). A host that lost the ownership while its `-A`
   commands ran gets a 409. Without this, a slow activation lands its take after
   the flip back and pulls the monitor away from the keyboard. On the agent side,
   no host gives away an assignment whose `assignee` is not the current `owner`:
@@ -480,14 +480,14 @@ soft-kvm connect --trigger keyboard \
 
 1. On start: read `agent.json`, `GET /state`, reconcile per §4.3. First run
    after a state-file loss never switches.
-2. Detector sees receiver attach → `--settle` stable → guards pass →
-   `POST /claim/<id>` (3 retries, each attempt bounded to 5 s, exponential
-   backoff with full jitter to 30 s; failure logged, never fatal).
+2. Detector sees receiver attach → `--settle` stable → guards pass → `POST
+   /claim/<id>` (3 retries, each attempt bounded to 5 s, exponential backoff
+   with full jitter to 30 s; failure logged, never fatal).
 3. Watcher: `GET /wait?epoch=N&id=<me>` (client timeout 60 s) → on wake,
    reconcile as in (1). A connection error is a reconcile trigger, not a fatal.
 4. Arrival watcher: while a device assignment names this host as assignee and is
-   not `arrived`, poll the declared device every 1 s for 60 s and
-   `POST /arrived` when it holds the link (§4.3).
+   not `arrived`, poll the declared device every 1 s for 60 s and `POST
+   /arrived` when it holds the link (§4.3).
 5. Guards re-evaluated every cycle; off-guard ⇒ fully dormant, zero traffic,
    re-checking the guards every 15 s (macOS).
 6. **Sleep detection:** after each `/wait` long-poll, compare wall-clock
@@ -674,21 +674,20 @@ Systemd install/print/uninstall for both roles, Linux only; on macOS the
 subcommand refuses with a pointer to launchd (§6.2). Bare `service install`
 prints the trial walkthrough as a shell transcript — the shared secret,
 `detect`, a by-hand trial of `serve`/`connect`, installing the coordinator, and
-how to re-run `service install -- [connect args]` once it works — and
-`service install --` validates those flags and prints the two install commands
-with them filled in. Each step runs independently, reading `SOFTKVM_TOKEN` from
-the environment (never a flag, §9):
+how to re-run `service install -- [connect args]` once it works — and `service
+install --` validates those flags and prints the two install commands with them
+filled in. Each step runs independently, reading `SOFTKVM_TOKEN` from the
+environment (never a flag, §9):
 
 - `service install serve [PORT] [--state PATH] [--instance NAME]
-  [--no-advertise]`
-  (root): copies the running binary to `/usr/local/bin/soft-kvm` (`0755`, temp
-  file + rename; skipped when the running binary already is that path), writes
-  `/etc/soft-kvm/env` (`0600
-  root:root`) from the embedded template, and
-  installs/enables the canonical coordinator unit (§6.4). The unit's
-  `ProtectHome=yes` rules out a binary under home, which is why the binary is
-  copied rather than referenced. Re-running refreshes the binary and re-renders
-  the env file from the template — hand edits are discarded.
+  [--no-advertise]` (root): copies the running binary to
+  `/usr/local/bin/soft-kvm` (`0755`, temp file + rename; skipped when the
+  running binary already is that path), writes `/etc/soft-kvm/env` (`0600
+  root:root`) from the embedded template, and installs/enables the canonical
+  coordinator unit (§6.4). The unit's `ProtectHome=yes` rules out a binary under
+  home, which is why the binary is copied rather than referenced. Re-running
+  refreshes the binary and re-renders the env file from the template — hand
+  edits are discarded.
 - `service install connect [connect args]` (regular user; refuses root): writes
   `~/.config/soft-kvm/env` (`0600`) and installs/enables the canonical agent
   user unit, then points at `loginctl enable-linger` for boot-before-login. A
@@ -814,8 +813,8 @@ with `--model NAME` (§5.6), and ddcutil's scan costs ~1–3 s.
 - **Gatekeeper:** Go's linker ad-hoc-signs `darwin/arm64` output even when
   cross-compiled from Linux, so the binary runs. The blocker is the
   `com.apple.quarantine` xattr, which attaches to anything fetched by a browser
-  or AirDrop; `scp` does not set it. If it is set,
-  `xattr -d com.apple.quarantine soft-kvm`.
+  or AirDrop; `scp` does not set it. If it is set, `xattr -d
+  com.apple.quarantine soft-kvm`.
 
 ### 6.3 Bluetooth trigger
 
@@ -883,13 +882,12 @@ one ownership bit, and ask the other hosts for one of two bounded writes (§9).
 | `GET /state`                              | → `200 {owner, epoch, since, activation, live, server_id, assignments}`                                                                                                                                                                                                                       |
 | `GET /wait?epoch=N&id=<me>`               | Long-poll. Returns `200 {owner, epoch}` immediately when `epoch ≠ N`; `204` after 50 s. Registers `id` as live for the duration, plus the grace of §4.3                                                                                                                                       |
 
-- **An assignment** is
-  `{kind, name, assignee, prev, seq, input, channel, arrived}`. `kind` is
-  `screen` or `hid`, and `(kind, name)` is the key: a monitor and a device may
-  share a name. `prev` is the assignee before this one, empty on a first take.
-  `input` is a screen's `VCP:SRC=VAL` (§5.6); `channel` is a device's
-  Easy-Switch channel, 1-3 (§5.5). `assignments` is sorted by kind, then name,
-  and always present.
+- **An assignment** is `{kind, name, assignee, prev, seq, input, channel,
+  arrived}`. `kind` is `screen` or `hid`, and `(kind, name)` is the key: a
+  monitor and a device may share a name. `prev` is the assignee before this one,
+  empty on a first take. `input` is a screen's `VCP:SRC=VAL` (§5.6); `channel`
+  is a device's Easy-Switch channel, 1-3 (§5.5). `assignments` is sorted by
+  kind, then name, and always present.
 - **Recording a take.** The same assignee, the same `input` or `channel` and the
   same `activation` as the assignment already there change nothing — a restarted
   agent re-posts its takes for free. Anything else replaces the assignment:
@@ -981,10 +979,9 @@ one ownership bit, and ask the other hosts for one of two bounded writes (§9).
   else.
 - The service is advertised to the whole LAN. What leaks is "a soft-kvm server
   exists here", never the token (§5.1). The `kh=` TXT value broadcasts only a
-  truncated fingerprint — 8 bytes of
-  `HKDF-SHA256(SOFTKVM_TOKEN, info="soft-kvm key fingerprint v1")`, hex — safe
-  because it is truncated, domain-separated from the TLS identity, and the token
-  is high-entropy.
+  truncated fingerprint — 8 bytes of `HKDF-SHA256(SOFTKVM_TOKEN, info="soft-kvm
+  key fingerprint v1")`, hex — safe because it is truncated, domain-separated
+  from the TLS identity, and the token is high-entropy.
 - The agent executes the `-A` and `-D` commands as given. Each is an argv slice
   — `connect` splits the flag's string itself, with no expansion — never a shell
   string: no `sh -c`, no interpolation of anything received from the server.
@@ -1001,10 +998,10 @@ Run at the end, against the assembled system. Both writes already work by hand
 and every one of them needs hardware that is not on the desk yet or a binary
 that does not exist yet.
 
-- [ ] Four-combo test with the USB switch (`lsusb` /
-      `ioreg -r -c IOUSBHostDevice`: switch-to-me / away × receiver present /
-      absent) — clean attach/detach, < 2 s, on **both** hosts. If this fails
-      there is no detector, and no detector means no trigger
+- [ ] Four-combo test with the USB switch (`lsusb` / `ioreg -r -c
+      IOUSBHostDevice`: switch-to-me / away × receiver present / absent) — clean
+      attach/detach, < 2 s, on **both** hosts. If this fails there is no
+      detector, and no detector means no trigger
 - [ ] Per-port VCP codes recorded for every input in use, from both hosts
 - [ ] Giving a device away fails on purpose (declare a `host=N` no host is
       paired on): the sender retries, the notification appears on the previous
@@ -1080,10 +1077,8 @@ that does not exist yet.
       guidance; `install serve` under sudo installs `/usr/local/bin/soft-kvm`
       and `/etc/soft-kvm/env` (`0600 root:root`); `install connect` as the user
       writes `~/.config/soft-kvm/env` (`0600`)
-- [ ] Coordinator runs from the copied binary:
-      `systemctl status
-      soft-kvm-serve` is active (running) despite
-      `ProtectHome=yes` and a mode-0700 home
+- [ ] Coordinator runs from the copied binary: `systemctl status soft-kvm-serve`
+      is active (running) despite `ProtectHome=yes` and a mode-0700 home
 - [ ] Agent runs from boot: `loginctl enable-linger`, reboot, the agent claims
       before any login
 
@@ -1353,8 +1348,8 @@ iron, and a USB relay board. Neither is on hand.
 [^5^]: BetterDisplay wiki — Integration features, CLI:
     https://github.com/waydabber/BetterDisplay/wiki/Integration-features,-CLI
     (confirmed syntax:
-    `"/Applications/BetterDisplay.app/Contents/MacOS/BetterDisplay" set -ddc -vcp=inputSelect -value=<code>`;
-    common codes: DP=15, HDMI=17)
+    `"/Applications/BetterDisplay.app/Contents/MacOS/BetterDisplay" set -ddc
+    -vcp=inputSelect -value=<code>`; common codes: DP=15, HDMI=17)
 
 [^6^]: m1ddc — DDC control on Apple Silicon via IOAVService, single binary:
     https://github.com/waydabber/m1ddc

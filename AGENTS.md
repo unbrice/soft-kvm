@@ -23,14 +23,14 @@ One binary, `soft-kvm` (module `github.com/unbrice/soft-kvm`), same artifact on
 every host, six subcommands:
 
 - `serve [IP:]PORT` — the coordinator. Owns `owner/epoch` and one **assignment**
-  per taken screen or device, serves `GET /state`, `POST /claim/{id}`,
-  `POST /take/{id}`, `POST /arrived/{id}` and `GET /wait?epoch=N&id=ME`
-  (long-poll) over mutual TLS: the server identity and the required client
-  certificate are both derived from the shared secret. Port defaults to 14873;
-  `--state` defaults to `$STATE_DIRECTORY/state.json` under systemd, else
+  per taken screen or device, serves `GET /state`, `POST /claim/{id}`, `POST
+  /take/{id}`, `POST /arrived/{id}` and `GET /wait?epoch=N&id=ME` (long-poll)
+  over mutual TLS: the server identity and the required client certificate are
+  both derived from the shared secret. Port defaults to 14873; `--state`
+  defaults to `$STATE_DIRECTORY/state.json` under systemd, else
   `StateDir/state.json`. It advertises itself over mDNS unless `--no-advertise`.
-- `connect --trigger LIST [--declare-screen DECL]... [--declare-hid DECL]... [-A COMMAND]... [-D COMMAND]... [flags]`
-  — the per-host agent.
+- `connect --trigger LIST [--declare-screen DECL]... [--declare-hid DECL]... [-A
+  COMMAND]... [-D COMMAND]... [flags]` — the per-host agent.
   - `--declare-screen 'NAME INPUT [TABLE]'` maps a monitor's EDID name to this
     host's input; `--declare-hid 'NAME VID:PID[:SLOT] [host=N]'` maps a shared
     device and its Easy-Switch channel (without `host=N`, the host watches and
@@ -72,10 +72,8 @@ every host, six subcommands:
   `SOFTKVM_TOKEN_FILE`, and loads it with `launchctl bootstrap`. Packagers can
   build with `-X main.managedBy=<packager>` (e.g. `nix` in `flake.nix`) to hide
   `service` from `--help` and refuse `service install` — pointing Nix builds to
-  `nixosModules.default` and other packagers to their package manager
-  (`service
-  print` and `service uninstall` remain available if invoked
-  directly).
+  `nixosModules.default` and other packagers to their package manager (`service
+  print` and `service uninstall` remain available if invoked directly).
 - `version` (also `--version`; no `-v`) — prints build version, commit, and
   target `GOOS/GOARCH` from `runtime/debug.ReadBuildInfo()`, with an optional
   `main.commit` override used only by Nix builds (`nix-<shortRev>`).
@@ -83,10 +81,10 @@ every host, six subcommands:
 `SOFTKVM_TOKEN` or `SOFTKVM_TOKEN_FILE` (env, never a flag; setting both is
 refused) is required by `serve`, `activate`, `connect`, and `service install`;
 `detect` and `version` need no token. `SOFTKVM_TOKEN_FILE` performs a bounded
-read (4 KiB cap), trims trailing `\r\n`, and warns if world-accessible
-(`mode & 0o007 != 0`, checked via `f.Stat()` on the open handle so symlinks such
-as `sops-nix`/`agenix` `/run/secrets/*` work and NixOS `LoadCredential` POSIX
-ACL group bits do not false-positive). The TLS identity and the mDNS `kh=`
+read (4 KiB cap), trims trailing `\r\n`, and warns if world-accessible (`mode &
+0o007 != 0`, checked via `f.Stat()` on the open handle so symlinks such as
+`sops-nix`/`agenix` `/run/secrets/*` work and NixOS `LoadCredential` POSIX ACL
+group bits do not false-positive). The TLS identity and the mDNS `kh=`
 fingerprint are deterministic, salt-free functions of the token.
 `SOFTKVM_SERVER` and `--server` override discovery.
 
@@ -156,18 +154,17 @@ It carries go 1.27, gopls, golangci-lint, just, dprint, reuse, rcodesign, and �
 on Linux — ddcutil. The `go 1.27` in `go.mod` is the language floor, not the
 toolchain. Non-Nix systems need Go ≥ 1.27, just, dprint and reuse installed by
 hand (see `CONTRIBUTING.md`). `nix/dev/flake.nix` provides only the dev/CI
-shells and formatter (`unstable.yml` and `stable.yml` run in
-`nix develop ./nix/dev#ci`: the same `nix/dev/flake.lock`, without gopls,
-ddcutil or a C toolchain, with goreleaser and rcodesign).
+shells and formatter (`unstable.yml` and `stable.yml` run in `nix develop
+./nix/dev#ci`: the same `nix/dev/flake.lock`, without gopls, ddcutil or a C
+toolchain, with goreleaser and rcodesign).
 
 The root `flake.nix` is the installable Linux-only flake (`x86_64-linux`,
 `aarch64-linux`), exporting `packages`, `apps`, `nixosModules.default`, and
-`checks`. It builds with `buildGoModule` (`env.CGO_ENABLED = 0`) and passes
-`-X main.commit=${self.shortRev or "dirty"}` (because Nix strips `.git` from
-source trees) and `-X main.managedBy=nix` (hiding `service` from `--help` and
-refusing `service install` in favor of `nixosModules.default`) — GoReleaser
-still uses zero `-X` ldflags, and no Markdown file is ever compiled into any
-binary.
+`checks`. It builds with `buildGoModule` (`env.CGO_ENABLED = 0`) and passes `-X
+main.commit=${self.shortRev or "dirty"}` (because Nix strips `.git` from source
+trees) and `-X main.managedBy=nix` (hiding `service` from `--help` and refusing
+`service install` in favor of `nixosModules.default`) — GoReleaser still uses
+zero `-X` ldflags, and no Markdown file is ever compiled into any binary.
 
 ## Commands
 
@@ -189,9 +186,9 @@ Three of those surprise people:
   but the closest annotation wins, so a file's own header is what shows up.
 - **`dprint fmt` reflows Markdown to 80 columns** (`textWrap: always`). Touch
   any Markdown file, run only `go fmt`, and `just check` fails on formatting.
-- **golangci-lint findings are advisory today** — the recipe ends it with
-  `|| true`, so only `reuse lint` can fail `just lint`. Read the findings
-  anyway; a change that adds any does not ship.
+- **golangci-lint findings are advisory today** — the recipe ends it with `||
+  true`, so only `reuse lint` can fail `just lint`. Read the findings anyway; a
+  change that adds any does not ship.
 
 ## Testing
 
@@ -237,8 +234,8 @@ jj sharp edges:
   the stack before shipping (`jj rebase -r <rev> -d 'trunk()'`).
 - `just sync` only rebases the stack holding `@`; rebase other heads explicitly:
   `jj rebase -b <head> -d 'trunk()' --skip-emptied`.
-- Any jj operation is undoable: `jj op log`, then `jj undo` or
-  `jj op restore <id>`.
+- Any jj operation is undoable: `jj op log`, then `jj undo` or `jj op restore
+  <id>`.
 - The `.githooks/pre-commit` formatting check hangs off `git commit`, which this
   workflow never runs. `just check` is the only thing that actually guards a
   push.
@@ -262,22 +259,22 @@ Two workflows publish binaries:
   `nix/dev/flake.lock`. Both workflows spell out that Markdown set,
   `unstable.yml` as `paths-ignore` and `stable.yml` as its diff guard; change
   them together.
-- Both `unstable.yml` and `stable.yml` run release builds in
-  `environment: release` (so the signing secrets stay scoped to `master`), pin
-  their GitHub Actions to commit SHAs (updated monthly via
-  `.github/dependabot.yml`), and package `darwin/arm64` (Apple Silicon only:
-  `IOAVService` does not exist on Intel) as a minimal `soft-kvm.app` bundle via
-  GoReleaser's post-build hook `sh deploy/sign-darwin.sh` (using
-  `deploy/Info.plist` and `rcodesign` from `nix/dev#ci` offline with
-  `--timestamp-url none`, bundle identifier `io.github.unbrice.soft-kvm`). The
-  `.app` bundle is required so LaunchServices indexes
-  `io.github.unbrice.soft-kvm` for macOS 15+ Local Network privacy under a user
-  LaunchAgent (installed via `soft-kvm service install`). On `unbrice/soft-kvm`,
-  both `unstable.yml` and `stable.yml` require `SOFTKVM_RELEASE_MACOS_SIGN_P12`
-  and `SOFTKVM_RELEASE_MACOS_SIGN_PASSWORD` and fail fast if either is missing;
-  on forks, an unset `SOFTKVM_RELEASE_MACOS_SIGN_P12` emits a workflow warning
-  and ad-hoc signs `soft-kvm.app`, while `SOFTKVM_RELEASE_MACOS_SIGN_P12`
-  without `SOFTKVM_RELEASE_MACOS_SIGN_PASSWORD` fails fast.
+- Both `unstable.yml` and `stable.yml` run release builds in `environment:
+  release` (so the signing secrets stay scoped to `master`), pin their GitHub
+  Actions to commit SHAs (updated monthly via `.github/dependabot.yml`), and
+  package `darwin/arm64` (Apple Silicon only: `IOAVService` does not exist on
+  Intel) as a minimal `soft-kvm.app` bundle via GoReleaser's post-build hook `sh
+  deploy/sign-darwin.sh` (using `deploy/Info.plist` and `rcodesign` from
+  `nix/dev#ci` offline with `--timestamp-url none`, bundle identifier
+  `io.github.unbrice.soft-kvm`). The `.app` bundle is required so LaunchServices
+  indexes `io.github.unbrice.soft-kvm` for macOS 15+ Local Network privacy under
+  a user LaunchAgent (installed via `soft-kvm service install`). On
+  `unbrice/soft-kvm`, both `unstable.yml` and `stable.yml` require
+  `SOFTKVM_RELEASE_MACOS_SIGN_P12` and `SOFTKVM_RELEASE_MACOS_SIGN_PASSWORD` and
+  fail fast if either is missing; on forks, an unset
+  `SOFTKVM_RELEASE_MACOS_SIGN_P12` emits a workflow warning and ad-hoc signs
+  `soft-kvm.app`, while `SOFTKVM_RELEASE_MACOS_SIGN_P12` without
+  `SOFTKVM_RELEASE_MACOS_SIGN_PASSWORD` fails fast.
 - The release skill (`.agents/skills/release/SKILL.md`) writes the changelog
   section with you and ships it; nobody tags or edits a release by hand. Archive
   names carry no version, so
@@ -289,24 +286,24 @@ Two workflows publish binaries:
 **Allowed:** read files, `go test`, `just test-unit`, `just lint`, `just fmt`,
 `just check`, `nix develop ./nix/dev`.
 
-**Require approval:** anything that pushes or opens PRs (`jj git push`,
-`just ship`, `git push`), adding or removing dependencies, `.github/` changes,
+**Require approval:** anything that pushes or opens PRs (`jj git push`, `just
+ship`, `git push`), adding or removing dependencies, `.github/` changes,
 `flake.nix` and `flake.lock` changes, destructive ops.
 
 ## Conventions
 
-- **Commits:** `<type>: <summary>` (imperative). Types:
-  `feat fix refactor docs test chore style perf`. Body: explain *why*, in bullet
-  points. Ends with the DCO sign-off
-  `Signed-off-by: Brice Arnould <brice@vleu.net>` (see `CONTRIBUTING.md` —
-  dual-licensed MIT OR Apache-2.0, DCO sign-off required, no GPG key needed).
+- **Commits:** `<type>: <summary>` (imperative). Types: `feat fix refactor docs
+  test chore style perf`. Body: explain *why*, in bullet points. Ends with the
+  DCO sign-off `Signed-off-by: Brice Arnould <brice@vleu.net>` (see
+  `CONTRIBUTING.md` — dual-licensed MIT OR Apache-2.0, DCO sign-off required, no
+  GPG key needed).
 - **AI attribution:** `AI_POLICY.md` binds whoever triggers the ship — read the
   full diff, be able to explain it, flag a substantially AI-generated change in
   the commit description with `AI-generated.` (adding `, reviewed by committer.`
   on review feedback) above `Signed-off-by:`. Do not name the model.
 - **Code style:** idiomatic Go, zero CGO, `go fmt`. Terse, self-contained doc
-  comments explaining invariants and why. Each file opens with a one-line
-  `// file.go: <concern>` comment.
+  comments explaining invariants and why. Each file opens with a one-line `//
+  file.go: <concern>` comment.
 - **Naming:** a name says what the thing is. Define it in one sentence, and grep
   the codebase for it and for its competitors to avoid clashes. Prefer the
   hardware's or the standard's own term (Easy-Switch channel, Input Source,

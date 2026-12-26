@@ -64,9 +64,9 @@ gh api repos/:owner/:repo/git/matching-refs/tags/v --jq '.[].ref' | sed 's|refs/
 
 - **No tag yet:** the next version is `v0.1.0`. Write a short first-release
   summary of what soft-kvm does, from `README.md`, rather than the history.
-- **Otherwise:** `v0.X.Y` → `v0.(X+1).0`. Resolve the tag's commit with
-  `gh api repos/:owner/:repo/git/ref/tags/<prev_tag> --jq .object.sha` (jj may
-  not have imported the tag) and read the range:
+- **Otherwise:** `v0.X.Y` → `v0.(X+1).0`. Resolve the tag's commit with `gh api
+  repos/:owner/:repo/git/ref/tags/<prev_tag> --jq .object.sha` (jj may not have
+  imported the tag) and read the range:
   ```sh
   jj log -r '<prev_sha>..<unstable_sha>' --no-graph -T 'commit_id.short() ++ " " ++ description ++ "\n---\n"'
   ```
